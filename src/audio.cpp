@@ -1,0 +1,284 @@
+#define NOMINMAX
+#include "audio.h"
+#include "settings.h"
+#include <functiondiscoverykeys_devpkey.h>
+#include <propvarutil.h>
+#include <cmath>
+#include <algorithm>
+#include <cstdio>
+
+namespace z2z {
+
+using namespace DirectX;
+
+static const CLSID kCLSID_MMDeviceEnumerator = {0xBCDE0395, 0xE52F, 0x467C, {0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E}};
+
+// 目标格式：48kHz / 2ch / float32
+static WAVEFORMATEXTENSIBLE make_wave_format() {
+    WAVEFORMATEXTENSIBLE wf{};
+    wf.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+    wf.Format.nChannels = 2;
+    wf.Format.nSamplesPerSec = 48000;
+    wf.Format.wBitsPerSample = 32;
+    wf.Format.nBlockAlign = 8;            // 2ch * 4 bytes
+    wf.Format.nAvgBytesPerSec = 48000 * 8;
+    wf.Format.cbSize = 22;
+    wf.Samples.wValidBitsPerSample = 32;
+    wf.dwChannelMask = 0x3;               // SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT
+    wf.SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+    return wf;
+}
+
+std::vector<AudioDeviceInfo> enum_audio_devices(bool loopback) {
+    std::vector<AudioDeviceInfo> out;
+    IMMDeviceEnumerator* en = nullptr;
+    if (FAILED(CoCreateInstance(kCLSID_MMDeviceEnumerator, nullptr, CLSCTX_ALL,
+                                __uuidof(IMMDeviceEnumerator), (void**)&en))) return out;
+    IMMDeviceCollection* coll = nullptr;
+    if (SUCCEEDED(en->EnumAudioEndpoints(loopback ? eRender : eCapture, DEVICE_STATE_ACTIVE, &coll))) {
+        UINT n = 0;
+        coll->GetCount(&n);
+        for (UINT i = 0; i < n; ++i) {
+            IMMDevice* dev = nullptr;
+            if (SUCCEEDED(coll->Item(i, &dev))) {
+                LPWSTR id = nullptr;
+                dev->GetId(&id);
+                std::string name;
+                IPropertyStore* ps = nullptr;
+                if (SUCCEEDED(dev->OpenPropertyStore(STGM_READ, &ps))) {
+                    PROPVARIANT pv;
+                    PropVariantInit(&pv);
+                    if (SUCCEEDED(ps->GetValue(PKEY_Device_FriendlyName, &pv)) && pv.vt == VT_LPWSTR)
+                        name = utf8_from_wide(pv.pwszVal);
+                    PropVariantClear(&pv);
+                    ps->Release();
+                }
+                AudioDeviceInfo info;
+                info.id = utf8_from_wide(id ? id : L"");
+                info.name = name;
+                out.push_back(std::move(info));
+                if (id) CoTaskMemFree(id);
+                dev->Release();
+            }
+        }
+        coll->Release();
+    }
+    en->Release();
+    return out;
+}
+
+// ---- WasapiAudioCapture ----
+
+bool WasapiAudioCapture::init(bool loopback, const std::string& device_id) {
+    shutdown();
+
+    IMMDeviceEnumerator* en = nullptr;
+    if (FAILED(CoCreateInstance(kCLSID_MMDeviceEnumerator, nullptr, CLSCTX_ALL,
+                                __uuidof(IMMDeviceEnumerator), (void**)&en))) return false;
+    IMMDevice* dev = nullptr;
+    if (!device_id.empty()) {
+        IMMDeviceCollection* coll = nullptr;
+        if (SUCCEEDED(en->EnumAudioEndpoints(loopback ? eRender : eCapture, DEVICE_STATE_ACTIVE, &coll))) {
+            UINT n = 0;
+            coll->GetCount(&n);
+            for (UINT i = 0; i < n && !dev; ++i) {
+                IMMDevice* d = nullptr;
+                if (SUCCEEDED(coll->Item(i, &d))) {
+                    LPWSTR id = nullptr;
+                    d->GetId(&id);
+                    if (id && utf8_from_wide(id) == device_id) dev = d; else d->Release();
+                    if (id) CoTaskMemFree(id);
+                }
+            }
+            coll->Release();
+        }
+    }
+    if (!dev) en->GetDefaultAudioEndpoint(loopback ? eRender : eCapture, eConsole, &dev);
+    en->Release();
+    if (!dev) return false;
+
+    if (FAILED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void**)&client_))) {
+        dev->Release(); return false;
+    }
+
+    WAVEFORMATEXTENSIBLE wf = make_wave_format();
+    DWORD flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+    if (loopback) flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
+    HRESULT hr = client_->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 100000, 0, &wf.Format, nullptr);
+    if (FAILED(hr)) {
+        std::printf("[audio] IAudioClient::Initialize failed 0x%08X\n", (unsigned)hr);
+        client_->Release(); client_ = nullptr; dev->Release(); return false;
+    }
+    if (FAILED(client_->GetService(__uuidof(IAudioCaptureClient), (void**)&cap_))) {
+        client_->Release(); client_ = nullptr; dev->Release(); return false;
+    }
+    client_->Start();
+    dev->Release();
+
+    ring_.resize(kRingFloats);
+    head_ = count_ = 0;
+    running_ = true;
+    thread_ = std::thread(&WasapiAudioCapture::loop, this);
+    return true;
+}
+
+void WasapiAudioCapture::shutdown() {
+    running_ = false;
+    if (thread_.joinable()) thread_.join();
+    if (client_) { client_->Stop(); }
+    if (cap_) { cap_->Release(); cap_ = nullptr; }
+    if (client_) { client_->Release(); client_ = nullptr; }
+}
+
+void WasapiAudioCapture::loop() {
+    while (running_) {
+        UINT32 packet_frames = 0;
+        while (SUCCEEDED(cap_->GetNextPacketSize(&packet_frames)) && packet_frames > 0) {
+            BYTE* data = nullptr;
+            UINT32 frames = 0;
+            DWORD flags = 0;
+            HRESULT hr = cap_->GetBuffer(&data, &frames, &flags, nullptr, nullptr);
+            if (SUCCEEDED(hr) && data && frames > 0) {
+                {
+                    std::lock_guard<std::mutex> lk(mtx_);
+                    size_t cap = ring_.size();
+                    const float* src = (const float*)data;
+                    size_t n = (size_t)frames * 2;
+                    if (flags & AUDCLNT_BUFFERFLAGS_SILENT) {
+                        for (size_t i = 0; i < n; ++i) {
+                            size_t w = (head_ + count_) % cap;
+                            ring_[w] = 0.0f;
+                            if (count_ < cap) count_++; else head_ = (head_ + 1) % cap;
+                        }
+                    } else {
+                        for (size_t i = 0; i < n; ++i) {
+                            size_t w = (head_ + count_) % cap;
+                            ring_[w] = src[i];
+                            if (count_ < cap) count_++; else head_ = (head_ + 1) % cap;
+                        }
+                    }
+                }
+                cap_->ReleaseBuffer(frames);
+            } else {
+                break;
+            }
+        }
+        Sleep(1);
+    }
+}
+
+void WasapiAudioCapture::read(float* dst, size_t frames) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    size_t need = frames * 2;
+    size_t got = need < count_ ? need : count_;
+    size_t cap = ring_.size();
+    for (size_t i = 0; i < got; ++i) dst[i] = ring_[(head_ + i) % cap];
+    head_ = (head_ + got) % cap;
+    count_ -= got;
+    for (size_t i = got; i < need; ++i) dst[i] = 0.0f;
+}
+
+// ---- AudioMixer ----
+
+WasapiAudioCapture* AudioMixer::capture_for(AudioCaptureKind kind, const std::string& device_id) {
+    auto key = std::make_pair((int)kind, device_id);
+    auto it = captures_.find(key);
+    if (it != captures_.end()) return it->second.get();
+    auto cap = std::make_unique<WasapiAudioCapture>();
+    if (!cap->init(kind == AudioCaptureKind::DesktopLoopback, device_id)) return nullptr;
+    auto* raw = cap.get();
+    captures_.emplace(key, std::move(cap));
+    return raw;
+}
+
+void AudioMixer::mix(const Scene* scene, const ScreenToWorldZ0& z0, size_t frames, float* dst,
+                     std::vector<std::pair<float, float>>* levels) {
+    for (size_t i = 0; i < frames * 2; ++i) dst[i] = 0.0f;
+    if (levels) levels->clear();
+    if (!scene) return;
+
+    XMVECTOR cam_pos = XMLoadFloat3(&scene->camera.position);
+    XMVECTOR cam_tgt = XMLoadFloat3(&scene->camera.target);
+    XMVECTOR forward = XMVector3Normalize(cam_tgt - cam_pos);
+    XMVECTOR up = XMLoadFloat3(&scene->camera.up);
+    XMVECTOR right = XMVector3Normalize(XMVector3Cross(up, forward));
+
+    std::vector<float> src(frames * 2);
+    for (auto& l : scene->layers()) {
+        if (!l->is_audio) continue;
+        float peakL = 0.0f, peakR = 0.0f;
+
+        if (l->visible && !l->audio_muted) {
+            WasapiAudioCapture* cap = capture_for(l->audio_kind, l->audio_device_id);
+            if (cap) cap->read(src.data(), frames); else std::fill(src.begin(), src.end(), 0.0f);
+
+            if (!l->is_3d) {
+                for (size_t i = 0; i < frames; ++i) {
+                    float sL = src[i * 2] * l->audio_volume;
+                    float sR = src[i * 2 + 1] * l->audio_volume;
+                    dst[i * 2] += sL; dst[i * 2 + 1] += sR;
+                    peakL = std::max(peakL, std::fabs(sL));
+                    peakR = std::max(peakR, std::fabs(sR));
+                }
+            } else {
+                XMVECTOR spos = l->geometry_center_with_parent(scene, z0);
+                XMVECTOR delta = spos - cam_pos;
+                float dist = XMVectorGetX(XMVector3Length(delta));
+                float gain = (dist <= l->audio_ref_dist) ? 1.0f : (l->audio_ref_dist / dist);
+                if (dist >= l->audio_max_dist) gain = 0.0f;
+                XMVECTOR dir = XMVector3Normalize(delta);
+                float pan = XMVectorGetX(XMVector3Dot(dir, right));
+                if (pan < -1.0f) pan = -1.0f;
+                if (pan > 1.0f) pan = 1.0f;
+                float angle = (pan + 1.0f) * (3.14159265f / 4.0f);
+                float lg = std::cosf(angle) * gain * l->audio_volume;
+                float rg = std::sinf(angle) * gain * l->audio_volume;
+                for (size_t i = 0; i < frames; ++i) {
+                    float mono = (src[i * 2] + src[i * 2 + 1]) * 0.5f;
+                    float sL = mono * lg, sR = mono * rg;
+                    dst[i * 2] += sL; dst[i * 2 + 1] += sR;
+                    peakL = std::max(peakL, std::fabs(sL));
+                    peakR = std::max(peakR, std::fabs(sR));
+                }
+            }
+        }
+
+        // 始终记录峰值并做平滑衰减（静音/不可见层自然衰减到 0）
+        auto& p = levels_[l->id];
+        p.first  = std::max(peakL, p.first * 0.85f);
+        p.second = std::max(peakR, p.second * 0.85f);
+        if (levels) levels->push_back({p.first, p.second});
+    }
+
+    for (size_t i = 0; i < frames * 2; ++i) {
+        float v = dst[i];
+        if (v > 1.0f) v = 1.0f;
+        else if (v < -1.0f) v = -1.0f;
+        dst[i] = v;
+    }
+}
+
+void AudioMixer::spatial_gain(const Layer* l, const Scene* scene, const ScreenToWorldZ0& z0,
+                              float* lg, float* rg) {
+    *lg = 0.0f; *rg = 0.0f;
+    if (!l || !scene) return;
+    XMVECTOR cam_pos = XMLoadFloat3(&scene->camera.position);
+    XMVECTOR cam_tgt = XMLoadFloat3(&scene->camera.target);
+    XMVECTOR forward = XMVector3Normalize(cam_tgt - cam_pos);
+    XMVECTOR up = XMLoadFloat3(&scene->camera.up);
+    XMVECTOR right = XMVector3Normalize(XMVector3Cross(up, forward));
+    XMVECTOR spos = l->geometry_center_with_parent(scene, z0);
+    XMVECTOR delta = spos - cam_pos;
+    float dist = XMVectorGetX(XMVector3Length(delta));
+    float gain = (dist <= l->audio_ref_dist) ? 1.0f : (l->audio_ref_dist / dist);
+    if (dist >= l->audio_max_dist) gain = 0.0f;
+    XMVECTOR dir = XMVector3Normalize(delta);
+    float pan = XMVectorGetX(XMVector3Dot(dir, right));
+    if (pan < -1.0f) pan = -1.0f;
+    if (pan > 1.0f) pan = 1.0f;
+    float angle = (pan + 1.0f) * (3.14159265f / 4.0f);
+    *lg = std::cosf(angle) * gain;
+    *rg = std::sinf(angle) * gain;
+}
+
+} // namespace z2z

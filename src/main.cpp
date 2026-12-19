@@ -1,0 +1,320 @@
+// Z2z 渲染层骨架 —— Win32 + D3D11 + Dear ImGui。
+// 阶段 A–G+：多场景、全局设置、菜单栏 + OBS 风格三栏、FFmpeg 录制、净画面分离。
+#include <Windows.h>
+#include <objbase.h>
+#include <d3d11.h>
+#include <memory>
+#include <vector>
+#include <cstdio>
+
+#include "scene.h"
+#include "compositor.h"
+#include "texture.h"
+#include "capture.h"
+#include "command.h"
+#include "ui.h"
+#include "output.h"
+#include "settings.h"
+#include "i18n.h"
+#include "project.h"
+#include "audio.h"
+#include "version.h"
+#include "updater.h"
+
+#pragma comment(lib, "d3d11.lib")
+#pragma comment(lib, "dxgi.lib")
+#pragma comment(lib, "d3dcompiler.lib")
+#pragma comment(lib, "dxguid.lib")
+#pragma comment(lib, "user32.lib")
+
+using namespace z2z;
+using namespace DirectX;
+
+#define IDI_APP_ICON 101
+
+static bool g_running = true;
+
+static ID3D11Device* g_dev = nullptr;
+static ID3D11DeviceContext* g_ctx = nullptr;
+static IDXGISwapChain* g_swap = nullptr;
+static ID3D11RenderTargetView* g_rtv = nullptr;
+static ID3D11Texture2D* g_back_tex = nullptr;
+
+static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (z2z::ui_handle_message(h, m, w, l)) return 0;
+    if (m == WM_SETICON) {
+        HINSTANCE hi = GetModuleHandleW(nullptr);
+        if (w == ICON_BIG)
+            SetClassLongPtrW(h, GCLP_HICON, (LONG_PTR)LoadImageW(hi, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR));
+        else
+            SetClassLongPtrW(h, GCLP_HICONSM, (LONG_PTR)LoadImageW(hi, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR));
+        return 0;
+    }
+    if (m == WM_DESTROY) { g_running = false; PostQuitMessage(0); return 0; }
+    if (m == WM_KEYDOWN && w == VK_ESCAPE) { g_running = false; PostQuitMessage(0); return 0; }
+    if (m == WM_SIZE) {
+        UINT cw = LOWORD(l), ch = HIWORD(l);
+        if (g_dev && g_swap && g_rtv && cw > 0 && ch > 0) {
+            g_rtv->Release(); g_rtv = nullptr;
+            if (g_back_tex) { g_back_tex->Release(); g_back_tex = nullptr; }
+            if (SUCCEEDED(g_swap->ResizeBuffers(0, cw, ch, DXGI_FORMAT_UNKNOWN, 0))) {
+                ID3D11Texture2D* back = nullptr;
+                g_swap->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&back);
+                if (back) {
+                    g_dev->CreateRenderTargetView(back, nullptr, &g_rtv);
+                    g_back_tex = back;
+                }
+            }
+        }
+        return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+static bool create_window_device(HWND& hwnd, int w, int h,
+                                 ID3D11Device*& dev, ID3D11DeviceContext*& ctx,
+                                 IDXGISwapChain*& swap, ID3D11RenderTargetView*& rtv,
+                                 ID3D11Texture2D*& back_tex) {
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.hIcon = (HICON)LoadImageW(wc.hInstance, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR);
+    wc.hIconSm = (HICON)LoadImageW(wc.hInstance, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR);
+    wc.lpszClassName = L"Z2zRender";
+    RegisterClassExW(&wc);
+
+    RECT rc{0, 0, w, h};
+    AdjustWindowRect(&rc, WS_OVERLAPPEDWINDOW, FALSE);
+    hwnd = CreateWindowW(L"Z2zRender", L"Z2z D3D11 + ImGui",
+                         WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
+                         rc.right - rc.left, rc.bottom - rc.top,
+                         nullptr, nullptr, wc.hInstance, nullptr);
+    if (!hwnd) return false;
+    ShowWindow(hwnd, SW_SHOW);
+
+    DXGI_SWAP_CHAIN_DESC sd{};
+    sd.BufferCount = 1;
+    sd.BufferDesc.Width = w; sd.BufferDesc.Height = h;
+    sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    sd.OutputWindow = hwnd;
+    sd.SampleDesc.Count = 1;
+    sd.Windowed = TRUE;
+
+    D3D_FEATURE_LEVEL fl{};
+    HRESULT hr = D3D11CreateDeviceAndSwapChain(
+        nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
+        D3D11_SDK_VERSION, &sd, &swap, &dev, &fl, &ctx);
+    if (FAILED(hr)) {
+        hr = D3D11CreateDeviceAndSwapChain(
+            nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
+            D3D11_SDK_VERSION, &sd, &swap, &dev, &fl, &ctx);
+        if (FAILED(hr)) return false;
+    }
+
+    ID3D11Texture2D* back = nullptr;
+    swap->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&back);
+    dev->CreateRenderTargetView(back, nullptr, &rtv);
+    back_tex = back;
+    return true;
+}
+
+int main() {
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    setvbuf(stdout, nullptr, _IONBF, 0);
+
+    const int WIN_W = 1280, WIN_H = 800;
+    HWND hwnd = nullptr;
+    ID3D11Device* dev = nullptr; ID3D11DeviceContext* ctx = nullptr;
+    IDXGISwapChain* swap = nullptr; ID3D11RenderTargetView* rtv = nullptr;
+    ID3D11Texture2D* back_tex = nullptr;
+    if (!create_window_device(hwnd, WIN_W, WIN_H, dev, ctx, swap, rtv, back_tex)) {
+        std::puts("device init failed"); return 1;
+    }
+    g_dev = dev; g_ctx = ctx; g_swap = swap; g_rtv = rtv; g_back_tex = back_tex;
+
+    // 加载设置（失败则用默认值）；recording_dir 为空时由 recordings_dir() 取默认
+    AppSettings settings;
+    load_settings(settings, settings_path().c_str());
+    i18n_load(settings.language);
+    SetWindowTextW(hwnd, wide_from_utf8(app_window_title()).c_str());
+    SetWindowDisplayAffinity(hwnd, settings.hide_from_capture ? WDA_EXCLUDEFROMCAPTURE : WDA_NONE);
+
+    Compositor comp;
+    if (!comp.init(dev)) return 2;
+    ui_init(hwnd, dev, ctx);
+
+    // 离屏净画面（画布尺寸来自设置）
+    int canvas_w = settings.canvas_width, canvas_h = settings.canvas_height;
+    ID3D11Texture2D* scene_tex = nullptr;
+    ID3D11RenderTargetView* scene_rtv = nullptr;
+    ID3D11ShaderResourceView* scene_srv = nullptr;
+    auto create_canvas = [&](int w, int h) {
+        if (scene_srv) { scene_srv->Release(); scene_srv = nullptr; }
+        if (scene_rtv) { scene_rtv->Release(); scene_rtv = nullptr; }
+        if (scene_tex) { scene_tex->Release(); scene_tex = nullptr; }
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = w; td.Height = h; td.MipLevels = 1; td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        dev->CreateTexture2D(&td, nullptr, &scene_tex);
+        dev->CreateRenderTargetView(scene_tex, nullptr, &scene_rtv);
+        dev->CreateShaderResourceView(scene_tex, nullptr, &scene_srv);
+        canvas_w = w; canvas_h = h;
+    };
+    create_canvas(settings.canvas_width, settings.canvas_height);
+
+    Recorder recorder;
+    recorder.init(dev);
+
+    // 源注册
+    SourceRegistry sources;
+    std::vector<std::shared_ptr<Z2ZSource>> source_list;
+    std::vector<ID3D11ShaderResourceView*> all_textures;
+
+    auto capture = std::make_shared<DxgiCaptureSource>();
+    capture->init(dev);
+    capture->name = "Desktop"; capture->width = 1920; capture->height = 1080;
+    sources.add(capture);
+    source_list.push_back(capture);
+
+    auto add_static = [&](const char* name, ID3D11ShaderResourceView* tex, int tw, int th) {
+        auto s = std::make_shared<StaticSource>();
+        s->texture = tex; s->name = name; s->width = tw; s->height = th;
+        sources.add(s); source_list.push_back(s); all_textures.push_back(tex);
+        return s;
+    };
+    auto greenMask     = add_static("Green mask",     make_solid(dev, 0x80008000), 16, 16);
+    auto orangeChecker = add_static("Orange checker", make_checkerboard(dev, 256, 0xFF0066FF, 0xFF222222), 256, 256);
+    add_static("Magenta solid", make_solid(dev, 0xFFFF00FF), 16, 16);
+    add_static("Blue checker", make_checkerboard(dev, 256, 0xFFFF6020, 0xFFDDDDDD), 256, 256);
+
+    // 初始场景集合
+    SceneCollection collection;
+    collection.clear_to_single();
+    {
+        Scene& sc = collection.scenes[0];
+        sc.name = "Scene";
+        sc.camera.position = XMFLOAT3{0, 0, -5};
+        sc.camera.target = XMFLOAT3{0, 0, 0};
+        sc.camera.fov_deg = 60;
+
+        auto planeA = std::make_shared<Layer>();
+        planeA->name = "Desktop Plane A"; planeA->is_3d = true; planeA->init_3d = true;
+        planeA->position = XMFLOAT3{0, 0, 0}; planeA->rotation_deg = XMFLOAT3{0, 25, 0};
+        planeA->scale = XMFLOAT3{3, 2, 1}; planeA->source = capture;
+        sc.add_layer(planeA);
+
+        auto mask = std::make_shared<Layer>();
+        mask->name = "Green mask";
+        mask->x = canvas_w / 2 - 200; mask->y = canvas_h / 2 - 100; mask->w = 400; mask->h = 200;
+        mask->source = greenMask;
+        sc.add_layer(mask);
+
+        auto planeB = std::make_shared<Layer>();
+        planeB->name = "Orange checker B"; planeB->is_3d = true; planeB->init_3d = true;
+        planeB->position = XMFLOAT3{0.6f, 0.3f, 1.5f}; planeB->scale = XMFLOAT3{3, 2, 1};
+        planeB->source = orangeChecker;
+        sc.add_layer(planeB);
+    }
+
+    // 工作区自动加载 / 关闭自动保存
+    std::wstring workspace_path = exe_dir() + L"\\workspace.z2z";
+    if (GetFileAttributesW(workspace_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        load_project(workspace_path.c_str(), collection, sources, source_list, all_textures, dev);
+        std::printf("[main] loaded workspace.z2z\n");
+    } else {
+        // 首次启动：加载便携默认展示场景，并保存为 workspace.z2z
+        std::wstring demo = exe_dir() + L"\\assets\\once.z2z";
+        if (GetFileAttributesW(demo.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            if (load_project(demo.c_str(), collection, sources, source_list, all_textures, dev)) {
+                save_project(workspace_path.c_str(), collection);
+                std::printf("[main] loaded demo scene assets\\once.z2z -> workspace.z2z\n");
+            }
+        }
+    }
+
+    // 异步检查更新（后台线程，静默容错）
+    std::shared_ptr<UpdateInfo> update_info = std::make_shared<UpdateInfo>();
+    if (settings.check_updates) {
+        check_for_updates_async(update_info, kAppVersion, settings.ignored_update_version);
+    } else {
+        update_info->checked = true;
+    }
+
+    UIState ui_state;
+    CompositionCommandQueue queue;
+    History history;
+    AudioMixer mixer;
+    MSG msg{};
+    while (g_running) {
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) { g_running = false; break; }
+            TranslateMessage(&msg); DispatchMessageW(&msg);
+        }
+        if (!g_running) break;
+
+        // 画布尺寸变化（录制中禁止）
+        if (!recorder.recording() &&
+            (settings.canvas_width != canvas_w || settings.canvas_height != canvas_h)) {
+            create_canvas(settings.canvas_width, settings.canvas_height);
+        }
+
+        ui_new_frame();
+        ui_build(ui_state, collection, queue, source_list, sources, all_textures, recorder, scene_srv, scene_tex, settings, history, mixer, update_info);
+
+        queue.drain_into(collection, sources, (float)canvas_w, (float)canvas_h, &history);
+
+        Scene* scene = collection.active();
+        if (scene) {
+            ScreenToWorldZ0 z0 = reference_z0((float)canvas_w, (float)canvas_h);
+            comp.render(ctx, scene_rtv, *scene, (float)canvas_w, (float)canvas_h);
+            recorder.capture_frame(ctx, scene_tex, &mixer, scene, z0);
+
+            // 未录制或暂停时按本帧实际 dt 混音：保持电平表实时 + 排空环形缓冲，
+            // 避免高刷屏抽空缓冲、也避免恢复时灌入暂停期间的过期声音
+            if (!recorder.recording() || recorder.paused()) {
+                static std::chrono::steady_clock::time_point last_audio = std::chrono::steady_clock::now();
+                auto now_a = std::chrono::steady_clock::now();
+                double dt = std::chrono::duration<double>(now_a - last_audio).count();
+                last_audio = now_a;
+                size_t af = (size_t)(48000.0 * dt);
+                if (af < 1) af = 1;
+                if (af > 4800) af = 4800;
+                std::vector<float> abuf(af * 2);
+                mixer.mix(scene, z0, af, abuf.data(), nullptr);
+            }
+        }
+
+        RECT rc{};
+        GetClientRect(hwnd, &rc);
+        float cw = (float)(rc.right - rc.left), chh = (float)(rc.bottom - rc.top);
+        if (cw < 1.0f) cw = 1.0f;
+        if (chh < 1.0f) chh = 1.0f;
+        g_ctx->OMSetRenderTargets(1, &g_rtv, nullptr);
+        D3D11_VIEWPORT vp{0, 0, cw, chh, 0.0f, 1.0f};
+        g_ctx->RSSetViewports(1, &vp);
+        float bg[4] = {0.12f, 0.12f, 0.14f, 1.0f};
+        g_ctx->ClearRenderTargetView(g_rtv, bg);
+        ui_render(ctx);
+
+        g_swap->Present(1, 0);
+    }
+
+    // 关闭前自动保存工作区
+    save_project(workspace_path.c_str(), collection);
+
+    recorder.shutdown();
+    capture->shutdown();
+    ui_shutdown();
+    for (auto* t : all_textures) t->Release();
+    comp.shutdown();
+    scene_srv->Release(); scene_rtv->Release(); scene_tex->Release();
+    g_rtv->Release(); g_back_tex->Release(); g_swap->Release(); g_ctx->Release(); g_dev->Release();
+    DestroyWindow(hwnd);
+    CoUninitialize();
+    return 0;
+}

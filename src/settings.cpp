@@ -1,0 +1,99 @@
+#include "settings.h"
+#include <nlohmann/json.hpp>
+#include <fstream>
+#include <cstdio>
+
+using nlohmann::json;
+
+namespace z2z {
+
+std::wstring exe_dir() {
+    wchar_t exe[MAX_PATH] = {};
+    DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring dir = L".";
+    if (n > 0 && n < MAX_PATH) {
+        std::wstring p(exe, n);
+        size_t slash = p.find_last_of(L"\\/");
+        if (slash != std::wstring::npos) dir = p.substr(0, slash);
+    }
+    return dir;
+}
+
+std::wstring settings_path() {
+    return exe_dir() + L"\\config.json";
+}
+
+std::string utf8_from_wide(const std::wstring& ws) {
+    if (ws.empty()) return {};
+    int len = WideCharToMultiByte(CP_UTF8, 0, ws.c_str(), (int)ws.size(), nullptr, 0, nullptr, nullptr);
+    std::string out(len, 0);
+    if (len > 0) WideCharToMultiByte(CP_UTF8, 0, ws.c_str(), (int)ws.size(), &out[0], len, nullptr, nullptr);
+    return out;
+}
+
+std::wstring wide_from_utf8(const std::string& s) {
+    if (s.empty()) return {};
+    int len = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
+    std::wstring out(len, 0);
+    if (len > 0) MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), &out[0], len);
+    return out;
+}
+
+bool load_settings(AppSettings& s, const wchar_t* path) {
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) return false;
+    json j;
+    try { ifs >> j; }
+    catch (...) { return false; }
+
+    if (j.contains("hide_from_capture")) s.hide_from_capture = j["hide_from_capture"].get<bool>();
+    if (j.contains("language"))          s.language = j["language"].get<std::string>();
+    if (j.contains("check_updates"))     s.check_updates = j["check_updates"].get<bool>();
+    if (j.contains("ignored_update_version")) s.ignored_update_version = j["ignored_update_version"].get<std::string>();
+    if (j.contains("canvas_width"))       s.canvas_width = j["canvas_width"].get<int>();
+    if (j.contains("canvas_height"))      s.canvas_height = j["canvas_height"].get<int>();
+    if (j.contains("fps"))                s.fps = j["fps"].get<int>();
+    if (j.contains("recording_dir"))      s.recording_dir = j["recording_dir"].get<std::string>();
+    if (j.contains("encoder"))            s.encoder = j["encoder"].get<std::string>();
+    if (j.contains("rate_control"))       s.rate_control = j["rate_control"].get<std::string>();
+    if (j.contains("crf"))                s.crf = j["crf"].get<int>();
+    if (j.contains("bitrate_kbps"))       s.bitrate_kbps = j["bitrate_kbps"].get<int>();
+    if (j.contains("container"))          s.container = j["container"].get<std::string>();
+    if (j.contains("audio_bitrate_kbps")) s.audio_bitrate_kbps = j["audio_bitrate_kbps"].get<int>();
+    if (j.contains("enable_audio_recording")) s.enable_audio_recording = j["enable_audio_recording"].get<bool>();
+    if (j.contains("ui_bottom_h"))        s.ui_bottom_h = j["ui_bottom_h"].get<float>();
+    if (j.contains("ui_props_w"))         s.ui_props_w = j["ui_props_w"].get<float>();
+    if (j.contains("ui_scenes_w"))        s.ui_scenes_w = j["ui_scenes_w"].get<float>();
+    if (j.contains("ui_layers_w"))        s.ui_layers_w = j["ui_layers_w"].get<float>();
+    return true;
+}
+
+bool save_settings(const AppSettings& s, const wchar_t* path) {
+    json j;
+    j["hide_from_capture"] = s.hide_from_capture;
+    j["language"] = s.language;
+    j["check_updates"] = s.check_updates;
+    j["ignored_update_version"] = s.ignored_update_version;
+    j["canvas_width"] = s.canvas_width;
+    j["canvas_height"] = s.canvas_height;
+    j["fps"] = s.fps;
+    j["recording_dir"] = s.recording_dir;
+    j["encoder"] = s.encoder;
+    j["rate_control"] = s.rate_control;
+    j["crf"] = s.crf;
+    j["bitrate_kbps"] = s.bitrate_kbps;
+    j["container"] = s.container;
+    j["audio_bitrate_kbps"] = s.audio_bitrate_kbps;
+    j["enable_audio_recording"] = s.enable_audio_recording;
+    j["ui_bottom_h"] = s.ui_bottom_h;
+    j["ui_props_w"] = s.ui_props_w;
+    j["ui_scenes_w"] = s.ui_scenes_w;
+    j["ui_layers_w"] = s.ui_layers_w;
+
+    std::ofstream ofs(path, std::ios::binary);
+    if (!ofs) return false;
+    ofs << j.dump(2);
+    return true;
+}
+
+} // namespace z2z

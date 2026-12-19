@@ -1,0 +1,160 @@
+{
+  "active_scene": 0,
+  "scenes": [
+    {
+      "camera": {
+        "fov": 60.0,
+        "position": [
+          0.0,
+          0.0,
+          -5.0
+        ],
+        "target": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "layers": [
+        {
+          "anchor_point": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "anchor_to_world": false,
+          "h": 226.0,
+          "init_3d": true,
+          "is_3d": false,
+          "name": "Z2z.png",
+          "position": [
+            -3.9291892051696777,
+            1.7081559896469116,
+            0.0
+          ],
+          "rot": 0.0,
+          "rotation": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "scale": [
+            2.405626058578491,
+            2.3571906089782715,
+            1.0
+          ],
+          "source_file": "assets/Z2z.png",
+          "source_name": "Z2z.png",
+          "visible": true,
+          "w": 226.0,
+          "x": -1.4232865571975708,
+          "y": -1.422981858253479
+        },
+        {
+          "anchor_point": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "anchor_to_world": false,
+          "h": 100.0,
+          "init_3d": true,
+          "is_3d": true,
+          "name": "Desktop Plane A",
+          "position": [
+            0.0,
+            0.0,
+            -2.950000047683716
+          ],
+          "rot": 0.0,
+          "rotation": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "scale": [
+            3.0,
+            2.0,
+            1.0
+          ],
+          "source_file": "",
+          "source_name": "Desktop",
+          "visible": true,
+          "w": 100.0,
+          "x": 0.0,
+          "y": 0.0
+        },
+        {
+          "anchor_point": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "anchor_to_world": false,
+          "h": 100.0,
+          "init_3d": true,
+          "is_3d": true,
+          "name": "Orange checker B",
+          "position": [
+            0.0,
+            -1.75,
+            -2.25
+          ],
+          "rot": 0.0,
+          "rotation": [
+            95.0,
+            0.0,
+            0.0
+          ],
+          "scale": [
+            3.200000047683716,
+            3.2300000190734863,
+            1.0666667222976685
+          ],
+          "source_file": "",
+          "source_name": "Orange checker",
+          "visible": true,
+          "w": 100.0,
+          "x": 0.0,
+          "y": 0.0
+        },
+        {
+          "anchor_point": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "anchor_to_world": false,
+          "h": 200.0,
+          "init_3d": true,
+          "is_3d": false,
+          "name": "Green mask",
+          "position": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "rot": 0.0,
+          "rotation": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "scale": [
+            3.2075014114379883,
+            1.6037507057189941,
+            1.0
+          ],
+          "source_file": "",
+          "source_name": "Green mask",
+          "visible": true,
+          "w": 400.0,
+          "x": 440.0,
+          "y": 260.0
+        }
+      ],
+      "name": "Scene"
+    }
+  ],
+  "version": 2
+}
