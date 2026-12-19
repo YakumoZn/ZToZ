@@ -21,6 +21,7 @@ struct AppSettings {
     int canvas_width = 1280;
     int canvas_height = 720;
     int fps = 60;                     // 30 / 60
+    bool follow_scene_resolution = true;  // 跟随当前合成分辨率/帧率
 
     // 输出
     std::string recording_dir;        // UTF-8；空 = 默认 <exe_dir>/recordings
@@ -35,10 +36,13 @@ struct AppSettings {
     bool enable_audio_recording = true;
 
     // UI 布局（像素，拖拽分割条持久化）
-    float ui_bottom_h = 200.0f;       // 底部工作区高度
-    float ui_props_w = 340.0f;        // 属性栏宽度
-    float ui_scenes_w = 200.0f;       // 场景栏宽度
-    float ui_layers_w = 200.0f;       // 图层栏宽度
+    float ui_bottom_h = 220.0f;       // 底部工作区高度
+    float ui_props_w = 320.0f;        // 属性栏宽度（右列）
+    float ui_scenes_w = 240.0f;       // 场景栏宽度（左列）
+    float ui_controls_w = 270.0f;     // 控制栏宽度（右列，固定左右、图层面板弹性居中）
+
+    // 交互
+    bool snap_2d = true;              // 2D 拖动吸附
 };
 
 bool load_settings(AppSettings& s, const wchar_t* path);

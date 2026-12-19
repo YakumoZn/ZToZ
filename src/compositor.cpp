@@ -1,4 +1,7 @@
 #include "compositor.h"
+#include "text_source.h"
+#include "media_source.h"
+#include "browser_source.h"
 #include <algorithm>
 #include <cstdint>
 #include <unordered_map>
@@ -36,6 +39,7 @@ static ID3D11Buffer* make_buffer(ID3D11Device* dev, const void* data, UINT bytes
 }
 
 bool Compositor::init(ID3D11Device* dev) {
+    dev_ = dev;
     if (!effect_.init(dev)) return false;
 
     vb2d_ = make_buffer(dev, kQuad2D, sizeof(kQuad2D), D3D11_BIND_VERTEX_BUFFER);
@@ -70,6 +74,7 @@ bool Compositor::init(ID3D11Device* dev) {
 }
 
 void Compositor::shutdown() {
+    release_nested();
     if (depth_)  depth_->Release();
     if (blend_)  blend_->Release();
     if (raster_) raster_->Release();
@@ -83,6 +88,44 @@ void Compositor::shutdown() {
     ib_   = nullptr;
     vb3d_ = nullptr;
     vb2d_ = nullptr;
+    dev_  = nullptr;
+}
+
+void Compositor::release_nested() {
+    for (auto& kv : nested_) {
+        if (kv.second.srv) kv.second.srv->Release();
+        if (kv.second.rtv) kv.second.rtv->Release();
+        if (kv.second.tex) kv.second.tex->Release();
+    }
+    nested_.clear();
+}
+
+void Compositor::ensure_nested_rt(ID3D11Device* dev, SceneId id, int w, int h) {
+    if (w <= 0) w = 1;
+    if (h <= 0) h = 1;
+    auto it = nested_.find(id);
+    if (it != nested_.end() && it->second.w == w && it->second.h == h && it->second.srv)
+        return;
+    if (it != nested_.end()) {
+        if (it->second.srv) it->second.srv->Release();
+        if (it->second.rtv) it->second.rtv->Release();
+        if (it->second.tex) it->second.tex->Release();
+        nested_.erase(it);
+    }
+
+    NestedRT rt;
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = (UINT)w; td.Height = (UINT)h; td.MipLevels = 1; td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    if (SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &rt.tex))) {
+        dev->CreateRenderTargetView(rt.tex, nullptr, &rt.rtv);
+        dev->CreateShaderResourceView(rt.tex, nullptr, &rt.srv);
+    }
+    rt.w = w; rt.h = h;
+    nested_[id] = rt;
 }
 
 // 3D 段内深度排序：世界空间几何中心（含父级链）→ 视图空间 Z（far→near）
@@ -92,11 +135,19 @@ static float layer_view_depth(const Layer& l, const Scene* scene, const XMMATRIX
 }
 
 void Compositor::render(ID3D11DeviceContext* ctx, ID3D11RenderTargetView* rtv,
-                        Scene& scene, float width, float height) {
+                        SceneCollection& collection, float width, float height) {
+    Scene* scene = collection.active();
+    if (!scene) return;
+    rendered_.clear();
+    render_scene(ctx, rtv, *scene, collection, width, height, 0);
+}
+
+void Compositor::render_scene(ID3D11DeviceContext* ctx, ID3D11RenderTargetView* rtv,
+                              Scene& scene, SceneCollection& collection,
+                              float width, float height, int depth) {
     const std::vector<Segment>& segs = scene.segments();
 
-    float clear[4] = {0.10f, 0.10f, 0.13f, 1.0f};
-    ctx->ClearRenderTargetView(rtv, clear);
+    ctx->ClearRenderTargetView(rtv, scene.bg_color);
 
     D3D11_VIEWPORT vp{0, 0, width, height, 0.0f, 1.0f};
     ctx->RSSetViewports(1, &vp);
@@ -111,24 +162,78 @@ void Compositor::render(ID3D11DeviceContext* ctx, ID3D11RenderTargetView* rtv,
     ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     UINT stride = sizeof(Vertex), offset = 0;
 
-    // 帧开始：对可见源统一 begin_read（按指针去重，一源多图层只读一次；短超时不卡 60fps）
+    const ScreenToWorldZ0 z0 = reference_z0(width, height);
+
+    // 帧开始：解析可见源/嵌套合成的 SRV（按源指针去重；嵌套合成递归渲染到各自离屏 RT）
     std::unordered_map<Z2ZSource*, ID3D11ShaderResourceView*> src_srv;
+    std::unordered_map<LayerId, ID3D11ShaderResourceView*> comp_srv;
     std::vector<Z2ZSource*> active_sources;
     for (auto& l : scene.layers()) {
-        if (!l->visible || !l->source) continue;
-        Z2ZSource* s = l->source.get();
-        if (src_srv.find(s) != src_srv.end()) continue;
-        ID3D11ShaderResourceView* srv = nullptr;
-        bool ok = SUCCEEDED(s->begin_read(srv));
-        src_srv[s] = ok ? srv : nullptr;
-        active_sources.push_back(s);
+        if (!l->visible) continue;
+        if (l->is_comp) {
+            if (l->nested_scene_id == 0 || depth >= kMaxNestDepth) continue;
+            Scene* target = collection.find_scene(l->nested_scene_id);
+            if (!target || target->width <= 0 || target->height <= 0) continue;
+            if (rendered_.find(l->nested_scene_id) == rendered_.end()) {
+                ensure_nested_rt(dev_, l->nested_scene_id, target->width, target->height);
+                auto& n = nested_[l->nested_scene_id];
+                if (n.rtv) {
+                    render_scene(ctx, n.rtv, *target, collection,
+                                 (float)target->width, (float)target->height, depth + 1);
+                    rendered_.insert(l->nested_scene_id);
+                }
+            }
+            auto it = nested_.find(l->nested_scene_id);
+            comp_srv[l->id] = (it != nested_.end()) ? it->second.srv : nullptr;
+        } else if (l->source) {
+            if (l->is_solid)
+                static_cast<SolidColorSource*>(l->source.get())->ensure_updated(ctx, l->solid_color);
+            else if (l->is_text) {
+                auto* ts = static_cast<TextSource*>(l->source.get());
+                ts->ensure_updated(ctx, l->text_props);
+                if (ts->width > 0 && ts->height > 0) {
+                    if (l->text_props.custom_extents) {
+                        // 自定义文本区：图层尺寸跟随 extents
+                        l->w = (float)l->text_props.extents_w;
+                        l->h = (float)l->text_props.extents_h;
+                    } else if (!l->is_3d) {
+                        // 自适应：2D 同步为纹理自然像素尺寸
+                        l->w = (float)ts->width;
+                        l->h = (float)ts->height;
+                    } else {
+                        // 3D：保持像素密度与正确宽高比
+                        l->scale.x = (float)ts->width * z0.units_per_pixel_x;
+                        l->scale.y = (float)ts->height * z0.units_per_pixel_y;
+                    }
+                }
+            }
+            else if (l->is_media) {
+                auto* ms = static_cast<MediaSource*>(l->source.get());
+                ms->apply_props(l->media_props);
+                ms->present(ctx);
+            }
+            else if (l->is_browser) {
+                auto* bs = static_cast<BrowserSource*>(l->source.get());
+                bs->apply_props(l->browser_props);
+                bs->present(ctx);
+            }
+            Z2ZSource* s = l->source.get();
+            if (src_srv.find(s) != src_srv.end()) continue;
+            ID3D11ShaderResourceView* srv = nullptr;
+            bool ok = SUCCEEDED(s->begin_read(srv));
+            src_srv[s] = ok ? srv : nullptr;
+            active_sources.push_back(s);
+        }
     }
+
+    // 嵌套递归渲染会切换 RT/视口，绘制本场景前必须恢复
+    ctx->OMSetRenderTargets(1, &rtv, nullptr);
+    ctx->RSSetViewports(1, &vp);
 
     const float aspect = width / height;
     const XMMATRIX ortho = XMMatrixOrthographicOffCenterLH(0, width, height, 0, 0, 1);
     const XMMATRIX view  = scene.camera.view();
     const XMMATRIX viewProj = view * scene.camera.proj(aspect);
-    const ScreenToWorldZ0 z0 = reference_z0(width, height);
 
     effect_.bind(ctx);
 
@@ -138,7 +243,7 @@ void Compositor::render(ID3D11DeviceContext* ctx, ID3D11RenderTargetView* rtv,
 
         if (seg.type == Segment::Type::Single2D) {
             auto& l = seg.single;
-            ID3D11ShaderResourceView* srv = src_srv[l->source.get()];
+            ID3D11ShaderResourceView* srv = l->is_comp ? comp_srv[l->id] : src_srv[l->source.get()];
             if (!l->visible || !srv) continue;
             ctx->IASetVertexBuffers(0, 1, &vb2d_, &stride, &offset);
             effect_.apply(ctx, ortho, l->screen_matrix_with_parent(&scene), srv);
@@ -155,7 +260,7 @@ void Compositor::render(ID3D11DeviceContext* ctx, ID3D11RenderTargetView* rtv,
 
             ctx->IASetVertexBuffers(0, 1, &vb3d_, &stride, &offset);
             for (auto& l : group) {
-                ID3D11ShaderResourceView* srv = src_srv[l->source.get()];
+                ID3D11ShaderResourceView* srv = l->is_comp ? comp_srv[l->id] : src_srv[l->source.get()];
                 if (!l->visible || !srv) continue;
                 XMMATRIX world = l->world_matrix_with_parent(&scene, z0);
                 effect_.apply(ctx, viewProj, world, srv);

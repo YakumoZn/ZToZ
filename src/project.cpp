@@ -1,6 +1,9 @@
 #include "project.h"
 #include "image.h"
 #include "settings.h"
+#include "text_source.h"
+#include "media_source.h"
+#include "browser_source.h"
 #include <nlohmann/json.hpp>
 #include <fstream>
 #include <string>
@@ -79,6 +82,126 @@ static void load_camera(const json& j, SceneCamera& cam) {
     if (j.contains("fov")) cam.fov_deg = j["fov"].get<float>();
 }
 
+static void load_scene_comp(const json& sj, Scene& scene) {
+    scene.width = sj.value("width", 1920);
+    scene.height = sj.value("height", 1080);
+    scene.fps = sj.value("fps", 60);
+    if (sj.contains("bg_color") && sj["bg_color"].is_array() && sj["bg_color"].size() >= 4) {
+        for (int i = 0; i < 4; ++i) scene.bg_color[i] = sj["bg_color"][i].get<float>();
+    }
+}
+
+static json text_to_json(const TextProps& t) {
+    json j;
+    j["text"] = t.text;
+    j["font"] = t.font_name;
+    j["size"] = t.font_size;
+    j["bold"] = t.bold;
+    j["italic"] = t.italic;
+    j["color"] = {t.color[0], t.color[1], t.color[2], t.color[3]};
+    j["antialias"] = t.antialias;
+    j["align"] = t.align;
+    j["outline"] = t.outline;
+    j["outline_size"] = t.outline_size;
+    j["outline_color"] = {t.outline_color[0], t.outline_color[1], t.outline_color[2], t.outline_color[3]};
+    j["bg_color"] = {t.bg_color[0], t.bg_color[1], t.bg_color[2], t.bg_color[3]};
+    j["read_file"] = t.read_from_file;
+    j["file"] = t.file_path;
+    j["custom_extents"] = t.custom_extents;
+    j["extents_w"] = t.extents_w;
+    j["extents_h"] = t.extents_h;
+    j["word_wrap"] = t.word_wrap;
+    return j;
+}
+
+static TextProps text_from_json(const json& j) {
+    TextProps t;
+    t.text = j.value("text", "Hello Z2z");
+    t.font_name = j.value("font", "Microsoft YaHei");
+    t.font_size = j.value("size", 48);
+    t.bold = j.value("bold", false);
+    t.italic = j.value("italic", false);
+    if (j.contains("color") && j["color"].is_array() && j["color"].size() >= 4)
+        for (int i = 0; i < 4; ++i) t.color[i] = j["color"][i].get<float>();
+    t.antialias = j.value("antialias", true);
+    t.align = j.value("align", 0);
+    t.outline = j.value("outline", false);
+    t.outline_size = j.value("outline_size", 2);
+    if (j.contains("outline_color") && j["outline_color"].is_array() && j["outline_color"].size() >= 4)
+        for (int i = 0; i < 4; ++i) t.outline_color[i] = j["outline_color"][i].get<float>();
+    if (j.contains("bg_color") && j["bg_color"].is_array() && j["bg_color"].size() >= 4)
+        for (int i = 0; i < 4; ++i) t.bg_color[i] = j["bg_color"][i].get<float>();
+    t.read_from_file = j.value("read_file", false);
+    t.file_path = j.value("file", "");
+    t.custom_extents = j.value("custom_extents", false);
+    t.extents_w = j.value("extents_w", 600);
+    t.extents_h = j.value("extents_h", 200);
+    t.word_wrap = j.value("word_wrap", true);
+    return t;
+}
+
+static json media_to_json(const MediaProps& m) {
+    json j;
+    j["file"] = m.file_path;
+    j["loop"] = m.loop;
+    j["restart"] = m.restart_on_activate;
+    j["hw"] = m.hardware_decode;
+    j["speed"] = m.speed;
+    j["volume"] = m.volume;
+    j["muted"] = m.muted;
+    j["clear_on_end"] = m.clear_on_end;
+    j["close_when_inactive"] = m.close_when_inactive;
+    return j;
+}
+
+static MediaProps media_from_json(const json& j) {
+    MediaProps m;
+    m.file_path = j.value("file", "");
+    m.loop = j.value("loop", true);
+    m.restart_on_activate = j.value("restart", true);
+    m.hardware_decode = j.value("hw", false);
+    m.speed = j.value("speed", 1.0f);
+    m.volume = j.value("volume", 1.0f);
+    m.muted = j.value("muted", false);
+    m.clear_on_end = j.value("clear_on_end", true);
+    m.close_when_inactive = j.value("close_when_inactive", true);
+    return m;
+}
+
+static json browser_to_json(const BrowserProps& b) {
+    json j;
+    j["local_file"] = b.local_file;
+    j["url"] = b.url;
+    j["width"] = b.width;
+    j["height"] = b.height;
+    j["control_audio"] = b.control_audio;
+    j["volume"] = b.volume;
+    j["muted"] = b.muted;
+    j["use_custom_fps"] = b.use_custom_fps;
+    j["fps"] = b.fps;
+    j["custom_css"] = b.custom_css;
+    j["shutdown_when_inactive"] = b.shutdown_when_inactive;
+    j["refresh_on_activate"] = b.refresh_on_activate;
+    return j;
+}
+
+static BrowserProps browser_from_json(const json& j) {
+    BrowserProps b;
+    b.local_file = j.value("local_file", false);
+    b.url = j.value("url", "https://obsproject.com/browser-source");
+    b.width = j.value("width", 800);
+    b.height = j.value("height", 600);
+    b.control_audio = j.value("control_audio", false);
+    b.volume = j.value("volume", 1.0f);
+    b.muted = j.value("muted", false);
+    b.use_custom_fps = j.value("use_custom_fps", false);
+    b.fps = j.value("fps", 30);
+    b.custom_css = j.value("custom_css", "body { background-color: rgba(0, 0, 0, 0); margin: 0px auto; overflow: hidden; }");
+    b.shutdown_when_inactive = j.value("shutdown_when_inactive", false);
+    b.refresh_on_activate = j.value("refresh_on_activate", false);
+    return b;
+}
+
 static void load_layer(const json& lj, Scene& scene,
                        SourceRegistry& registry,
                        std::vector<std::shared_ptr<Z2ZSource>>& source_list,
@@ -94,6 +217,20 @@ static void load_layer(const json& lj, Scene& scene,
     l->init_3d = lj.value("init_3d", false);
     l->is_null = lj.value("is_null", false);
     l->parent_id = lj.value("parent_id", 0);   // 暂存旧 id，稍后重映射
+    l->is_solid = lj.value("is_solid", false);
+    if (lj.contains("solid_color") && lj["solid_color"].is_array() && lj["solid_color"].size() >= 4)
+        for (int i = 0; i < 4; ++i) l->solid_color[i] = lj["solid_color"][i].get<float>();
+    l->is_comp = lj.value("is_comp", false);
+    l->nested_scene_id = lj.value("nested_scene_id", 0);   // 暂存旧 id，稍后重映射
+    l->is_text = lj.value("is_text", false);
+    if (l->is_text && lj.contains("text") && lj["text"].is_object())
+        l->text_props = text_from_json(lj["text"]);
+    l->is_media = lj.value("is_media", false);
+    if (l->is_media && lj.contains("media") && lj["media"].is_object())
+        l->media_props = media_from_json(lj["media"]);
+    l->is_browser = lj.value("is_browser", false);
+    if (l->is_browser && lj.contains("browser") && lj["browser"].is_object())
+        l->browser_props = browser_from_json(lj["browser"]);
     l->is_audio = lj.value("is_audio", false);
     l->audio_kind = (AudioCaptureKind)lj.value("audio_kind", 0);
     l->audio_device_id = lj.value("audio_device_id", "");
@@ -108,11 +245,44 @@ static void load_layer(const json& lj, Scene& scene,
     l->rotation_deg = get_vec3(lj.value("rotation", json::array()), l->rotation_deg);
     l->scale = get_vec3(lj.value("scale", json::array()), l->scale);
     l->anchor_point = get_vec3(lj.value("anchor_point", json::array()), l->anchor_point);
-    l->source = resolve_source(lj.value("source_file", ""), lj.value("source_name", ""),
-                               registry, source_list, textures, device, file_map);
+    if (l->is_solid) {
+        auto solid = std::make_shared<SolidColorSource>();
+        solid->name = lj.value("source_name", "Solid");
+        l->source = solid;
+    } else if (l->is_text) {
+        auto t = std::make_shared<TextSource>();
+        t->name = lj.value("source_name", "Text");
+        l->source = t;
+    } else if (l->is_media) {
+        auto m = std::make_shared<MediaSource>();
+        m->init(device, l->media_props);
+        m->name = lj.value("source_name", "Media");
+        l->source = m;
+    } else if (l->is_browser) {
+        auto b = std::make_shared<BrowserSource>();
+        b->init(device, l->browser_props);
+        b->name = lj.value("source_name", "Browser");
+        l->source = b;
+    } else if (!l->is_comp) {
+        l->source = resolve_source(lj.value("source_file", ""), lj.value("source_name", ""),
+                                   registry, source_list, textures, device, file_map);
+    }
     scene.add_layer(l);
     LayerId saved_id = lj.value("id", 0);
     if (saved_id != 0) id_map[saved_id] = l->id;
+}
+
+// 场景 id 重映射：加载/反序列化后，把图层的 nested_scene_id 由旧 id 映射到新分配的 id
+static void remap_nested_scene_ids(SceneCollection& collection,
+                                   const std::unordered_map<SceneId, SceneId>& scene_id_map) {
+    for (auto& scene : collection.scenes) {
+        for (auto& l : scene.layers()) {
+            if (l->is_comp && l->nested_scene_id != 0) {
+                auto it = scene_id_map.find(l->nested_scene_id);
+                l->nested_scene_id = (it != scene_id_map.end()) ? it->second : 0;
+            }
+        }
+    }
 }
 
 std::string serialize_collection(SceneCollection& collection) {
@@ -123,7 +293,12 @@ std::string serialize_collection(SceneCollection& collection) {
     j["scenes"] = json::array();
     for (auto& scene : collection.scenes) {
         json sj;
+        sj["id"] = scene.id;
         sj["name"] = scene.name;
+        sj["width"] = scene.width;
+        sj["height"] = scene.height;
+        sj["fps"] = scene.fps;
+        sj["bg_color"] = {scene.bg_color[0], scene.bg_color[1], scene.bg_color[2], scene.bg_color[3]};
         sj["camera"]["position"] = {scene.camera.position.x, scene.camera.position.y, scene.camera.position.z};
         sj["camera"]["target"]   = {scene.camera.target.x, scene.camera.target.y, scene.camera.target.z};
         sj["camera"]["fov"]      = scene.camera.fov_deg;
@@ -144,6 +319,16 @@ std::string serialize_collection(SceneCollection& collection) {
             lj["id"] = l->id;
             lj["is_null"] = l->is_null;
             lj["parent_id"] = l->parent_id;
+            lj["is_solid"] = l->is_solid;
+            lj["solid_color"] = {l->solid_color[0], l->solid_color[1], l->solid_color[2], l->solid_color[3]};
+            lj["is_comp"] = l->is_comp;
+            lj["nested_scene_id"] = l->nested_scene_id;
+            lj["is_text"] = l->is_text;
+            if (l->is_text) lj["text"] = text_to_json(l->text_props);
+            lj["is_media"] = l->is_media;
+            if (l->is_media) lj["media"] = media_to_json(l->media_props);
+            lj["is_browser"] = l->is_browser;
+            if (l->is_browser) lj["browser"] = browser_to_json(l->browser_props);
             lj["is_audio"] = l->is_audio;
             lj["audio_kind"] = (int)l->audio_kind;
             lj["audio_device_id"] = l->audio_device_id;
@@ -182,9 +367,15 @@ bool load_project(const wchar_t* path, SceneCollection& collection, SourceRegist
 
     if (version >= 2 && j.contains("scenes") && j["scenes"].is_array()) {
         collection.scenes.clear();
+        collection.reset_id_counter();
+        std::unordered_map<SceneId, SceneId> scene_id_map;
         for (auto& sj : j["scenes"]) {
             Scene scene;
+            SceneId old_id = sj.value("id", (SceneId)0);
+            scene.id = collection.allocate_id();
+            scene_id_map[old_id] = scene.id;
             scene.name = sj.value("name", "Scene");
+            load_scene_comp(sj, scene);
             if (sj.contains("camera")) load_camera(sj["camera"], scene.camera);
             if (sj.contains("layers") && sj["layers"].is_array()) {
                 std::unordered_map<LayerId, LayerId> id_map;
@@ -200,6 +391,7 @@ bool load_project(const wchar_t* path, SceneCollection& collection, SourceRegist
             }
             collection.scenes.push_back(std::move(scene));
         }
+        remap_nested_scene_ids(collection, scene_id_map);
         if (collection.scenes.empty()) collection.clear_to_single();
         collection.active_index = j.value("active_scene", 0);
         if (collection.active_index >= (int)collection.scenes.size()) collection.active_index = 0;
@@ -238,7 +430,8 @@ static std::shared_ptr<Z2ZSource> match_source(
 
 static void load_layer_match(const json& lj, Scene& scene,
                              const std::vector<std::shared_ptr<Z2ZSource>>& source_list,
-                             std::unordered_map<LayerId, LayerId>& id_map) {
+                             std::unordered_map<LayerId, LayerId>& id_map,
+                             ID3D11Device* device) {
     auto l = std::make_shared<Layer>();
     l->name = lj.value("name", "layer");
     l->visible = lj.value("visible", true);
@@ -247,6 +440,20 @@ static void load_layer_match(const json& lj, Scene& scene,
     l->init_3d = lj.value("init_3d", false);
     l->is_null = lj.value("is_null", false);
     l->parent_id = lj.value("parent_id", 0);
+    l->is_solid = lj.value("is_solid", false);
+    if (lj.contains("solid_color") && lj["solid_color"].is_array() && lj["solid_color"].size() >= 4)
+        for (int i = 0; i < 4; ++i) l->solid_color[i] = lj["solid_color"][i].get<float>();
+    l->is_comp = lj.value("is_comp", false);
+    l->nested_scene_id = lj.value("nested_scene_id", 0);   // 暂存旧 id，稍后重映射
+    l->is_text = lj.value("is_text", false);
+    if (l->is_text && lj.contains("text") && lj["text"].is_object())
+        l->text_props = text_from_json(lj["text"]);
+    l->is_media = lj.value("is_media", false);
+    if (l->is_media && lj.contains("media") && lj["media"].is_object())
+        l->media_props = media_from_json(lj["media"]);
+    l->is_browser = lj.value("is_browser", false);
+    if (l->is_browser && lj.contains("browser") && lj["browser"].is_object())
+        l->browser_props = browser_from_json(lj["browser"]);
     l->is_audio = lj.value("is_audio", false);
     l->audio_kind = (AudioCaptureKind)lj.value("audio_kind", 0);
     l->audio_device_id = lj.value("audio_device_id", "");
@@ -261,14 +468,35 @@ static void load_layer_match(const json& lj, Scene& scene,
     l->rotation_deg = get_vec3(lj.value("rotation", json::array()), l->rotation_deg);
     l->scale = get_vec3(lj.value("scale", json::array()), l->scale);
     l->anchor_point = get_vec3(lj.value("anchor_point", json::array()), l->anchor_point);
-    l->source = match_source(lj.value("source_file", ""), lj.value("source_name", ""), source_list);
+    if (l->is_solid) {
+        auto solid = std::make_shared<SolidColorSource>();
+        solid->name = lj.value("source_name", "Solid");
+        l->source = solid;
+    } else if (l->is_text) {
+        auto t = std::make_shared<TextSource>();
+        t->name = lj.value("source_name", "Text");
+        l->source = t;
+    } else if (l->is_media) {
+        auto m = std::make_shared<MediaSource>();
+        m->init(device, l->media_props);
+        m->name = lj.value("source_name", "Media");
+        l->source = m;
+    } else if (l->is_browser) {
+        auto b = std::make_shared<BrowserSource>();
+        b->init(device, l->browser_props);
+        b->name = lj.value("source_name", "Browser");
+        l->source = b;
+    } else if (!l->is_comp) {
+        l->source = match_source(lj.value("source_file", ""), lj.value("source_name", ""), source_list);
+    }
     scene.add_layer(l);
     LayerId saved_id = lj.value("id", 0);
     if (saved_id != 0) id_map[saved_id] = l->id;
 }
 
 bool deserialize_collection(const std::string& text, SceneCollection& collection,
-                            const std::vector<std::shared_ptr<Z2ZSource>>& source_list) {
+                            const std::vector<std::shared_ptr<Z2ZSource>>& source_list,
+                            ID3D11Device* device) {
     json j;
     try { j = json::parse(text); }
     catch (...) { return false; }
@@ -276,13 +504,19 @@ bool deserialize_collection(const std::string& text, SceneCollection& collection
     int version = j.value("version", 1);
     if (version >= 2 && j.contains("scenes") && j["scenes"].is_array()) {
         collection.scenes.clear();
+        collection.reset_id_counter();
+        std::unordered_map<SceneId, SceneId> scene_id_map;
         for (auto& sj : j["scenes"]) {
             Scene scene;
+            SceneId old_id = sj.value("id", (SceneId)0);
+            scene.id = collection.allocate_id();
+            scene_id_map[old_id] = scene.id;
             scene.name = sj.value("name", "Scene");
+            load_scene_comp(sj, scene);
             if (sj.contains("camera")) load_camera(sj["camera"], scene.camera);
             if (sj.contains("layers") && sj["layers"].is_array()) {
                 std::unordered_map<LayerId, LayerId> id_map;
-                for (auto& lj : sj["layers"]) load_layer_match(lj, scene, source_list, id_map);
+                for (auto& lj : sj["layers"]) load_layer_match(lj, scene, source_list, id_map, device);
                 for (auto& l : scene.layers()) {
                     if (l->parent_id != 0) {
                         auto it = id_map.find(l->parent_id);
@@ -292,6 +526,7 @@ bool deserialize_collection(const std::string& text, SceneCollection& collection
             }
             collection.scenes.push_back(std::move(scene));
         }
+        remap_nested_scene_ids(collection, scene_id_map);
         if (collection.scenes.empty()) collection.clear_to_single();
         collection.active_index = j.value("active_scene", 0);
         if (collection.active_index >= (int)collection.scenes.size()) collection.active_index = 0;
@@ -302,7 +537,7 @@ bool deserialize_collection(const std::string& text, SceneCollection& collection
         if (j.contains("camera")) load_camera(j["camera"], scene.camera);
         if (j.contains("layers") && j["layers"].is_array()) {
             std::unordered_map<LayerId, LayerId> id_map;
-            for (auto& lj : j["layers"]) load_layer_match(lj, scene, source_list, id_map);
+            for (auto& lj : j["layers"]) load_layer_match(lj, scene, source_list, id_map, device);
             for (auto& l : scene.layers()) {
                 if (l->parent_id != 0) {
                     auto it = id_map.find(l->parent_id);

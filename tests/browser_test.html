@@ -1,0 +1,10 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><style>
+html,body{margin:0;padding:0;background:rgba(0,0,0,0);overflow:hidden}
+#box{position:absolute;width:120px;height:120px;background:#3af;animation:m 2s linear infinite}
+#half{position:absolute;left:40px;top:40px;width:200px;height:120px;background:rgba(255,255,255,0.5)}
+@keyframes m{0%{left:0;top:40%}50%{left:calc(100% - 120px);top:40%}100%{left:0;top:40%}}
+</style></head>
+<body><div id="box"></div><div id="half"></div>
+<script>var a=new AudioContext();var o=a.createOscillator();o.frequency.value=440;o.connect(a.destination);o.start();</script>
+</body></html>

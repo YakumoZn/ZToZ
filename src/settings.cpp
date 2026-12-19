@@ -53,6 +53,7 @@ bool load_settings(AppSettings& s, const wchar_t* path) {
     if (j.contains("canvas_width"))       s.canvas_width = j["canvas_width"].get<int>();
     if (j.contains("canvas_height"))      s.canvas_height = j["canvas_height"].get<int>();
     if (j.contains("fps"))                s.fps = j["fps"].get<int>();
+    if (j.contains("follow_scene_resolution")) s.follow_scene_resolution = j["follow_scene_resolution"].get<bool>();
     if (j.contains("recording_dir"))      s.recording_dir = j["recording_dir"].get<std::string>();
     if (j.contains("encoder"))            s.encoder = j["encoder"].get<std::string>();
     if (j.contains("rate_control"))       s.rate_control = j["rate_control"].get<std::string>();
@@ -64,7 +65,8 @@ bool load_settings(AppSettings& s, const wchar_t* path) {
     if (j.contains("ui_bottom_h"))        s.ui_bottom_h = j["ui_bottom_h"].get<float>();
     if (j.contains("ui_props_w"))         s.ui_props_w = j["ui_props_w"].get<float>();
     if (j.contains("ui_scenes_w"))        s.ui_scenes_w = j["ui_scenes_w"].get<float>();
-    if (j.contains("ui_layers_w"))        s.ui_layers_w = j["ui_layers_w"].get<float>();
+    if (j.contains("ui_controls_w"))      s.ui_controls_w = j["ui_controls_w"].get<float>();
+    if (j.contains("snap_2d"))            s.snap_2d = j["snap_2d"].get<bool>();
     return true;
 }
 
@@ -77,6 +79,7 @@ bool save_settings(const AppSettings& s, const wchar_t* path) {
     j["canvas_width"] = s.canvas_width;
     j["canvas_height"] = s.canvas_height;
     j["fps"] = s.fps;
+    j["follow_scene_resolution"] = s.follow_scene_resolution;
     j["recording_dir"] = s.recording_dir;
     j["encoder"] = s.encoder;
     j["rate_control"] = s.rate_control;
@@ -88,7 +91,8 @@ bool save_settings(const AppSettings& s, const wchar_t* path) {
     j["ui_bottom_h"] = s.ui_bottom_h;
     j["ui_props_w"] = s.ui_props_w;
     j["ui_scenes_w"] = s.ui_scenes_w;
-    j["ui_layers_w"] = s.ui_layers_w;
+    j["ui_controls_w"] = s.ui_controls_w;
+    j["snap_2d"] = s.snap_2d;
 
     std::ofstream ofs(path, std::ios::binary);
     if (!ofs) return false;

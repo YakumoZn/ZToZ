@@ -23,3 +23,10 @@ screenshot_*.png
 .vscode/
 CMakeCache.txt
 CMakeFiles/
+third_party/cef/
+browser/
+dist/
+browser_host/build_obj/
+browser_host/build_log.txt
+tests/*.exe
+tests/*.obj

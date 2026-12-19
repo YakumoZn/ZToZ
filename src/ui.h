@@ -19,6 +19,7 @@ class Recorder;
 struct UIState {
     LayerId selected = 0;          // 0 = 无选中图层
     bool camera_selected = false;
+    bool ui_gesture_active = false; // 本帧是否处于连续交互手势（传给 drain_into 决定快照）
     int add_source = 0;
     bool lock_aspect = false;
     bool show_window_picker = false;
@@ -26,14 +27,31 @@ struct UIState {
     int settings_page = 0;         // 0=General, 1=Video, 2=Output
     bool show_status_bar = true;
     AppSettings settings_backup;   // Settings 取消时回退
-    bool show_add_scene = false;   // 「添加场景」模态弹窗
-    char add_scene_name[128] = {};
-    bool add_scene_focus = false;  // 打开时自动聚焦并全选
     bool import_image_requested = false; // 「图像」菜单项延后到弹窗关闭后导入
+    bool import_media_requested = false; // 「媒体源」菜单项延后到弹窗关闭后选择文件
     char status_msg[256] = {};           // 状态栏短暂提示
     double status_msg_until = 0.0;       // 到期时间（ImGui::GetTime()）
     bool show_update = false;            // 更新提示弹窗（当前是否打开）
     bool update_seen = false;            // 本会话是否已提示过更新
+
+    // 录制失败模态提示（展示 recorder.last_error()）
+    bool show_rec_error = false;
+    std::string rec_error_msg;
+
+    // 合成设置 / 新建场景弹窗（统一）
+    bool show_comp_modal = false;
+    int comp_edit_scene = -1;            // -1 = 新建；>=0 = 编辑该下标
+    char comp_name[128] = {};
+    int comp_preset = 0;                 // 0 匹配显示器 / 1 1920x1080 / 2 2560x1440 / 3 1280x720 / 4 1080x1920 / 5 自定义
+    int comp_width = 1920, comp_height = 1080, comp_fps = 60;
+    float comp_bg[4] = {0.10f, 0.10f, 0.12f, 1.0f};
+    bool comp_focus = false;
+
+    // 重命名场景弹窗
+    bool show_rename_scene = false;
+    int rename_scene_index = -1;
+    char rename_scene_name[128] = {};
+    bool rename_scene_focus = false;
 
     // 音频设备列表缓存（仅切换类型或打开下拉时刷新）
     std::vector<AudioDeviceInfo> audio_devices;
@@ -46,6 +64,7 @@ void ui_shutdown();
 void ui_new_frame();
 
 // source_list/registry/textures 非 const：Import Image / Load Project 会追加新源。
+// canvas_w/canvas_h/canvas_fps：有效画布尺寸与帧率（与离屏画布一致，供预览/选框/状态栏/空间音频）。
 void ui_build(UIState& st, SceneCollection& collection, CompositionCommandQueue& queue,
               std::vector<std::shared_ptr<Z2ZSource>>& source_list,
               SourceRegistry& registry,
@@ -53,6 +72,7 @@ void ui_build(UIState& st, SceneCollection& collection, CompositionCommandQueue&
               Recorder& recorder,
               ID3D11ShaderResourceView* scene_srv,
               ID3D11Texture2D* scene_tex,
+              int canvas_w, int canvas_h, int canvas_fps,
               AppSettings& settings,
               History& history,
               AudioMixer& mixer,

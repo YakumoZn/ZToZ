@@ -21,6 +21,15 @@
 #include "version.h"
 #include "updater.h"
 
+#include <gdiplus.h>
+#include <mfapi.h>
+#include <mmsystem.h>
+#include <unordered_set>
+#include "media_source.h"
+#include "browser_source.h"
+#pragma comment(lib, "gdiplus.lib")
+#pragma comment(lib, "winmm.lib")
+
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "d3dcompiler.lib")
@@ -124,6 +133,15 @@ int main() {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     setvbuf(stdout, nullptr, _IONBF, 0);
 
+    // GDI+ 生命周期（文本图层源离线渲染用）
+    Gdiplus::GdiplusStartupInput gdiplus_input;
+    ULONG_PTR gdiplus_token = 0;
+    Gdiplus::GdiplusStartup(&gdiplus_token, &gdiplus_input, nullptr);
+
+    // Media Foundation 生命周期（媒体源解码用）
+    MFStartup(MF_VERSION);
+    timeBeginPeriod(1);   // 1ms 系统时钟精度（媒体源高精度计时）
+
     const int WIN_W = 1280, WIN_H = 800;
     HWND hwnd = nullptr;
     ID3D11Device* dev = nullptr; ID3D11DeviceContext* ctx = nullptr;
@@ -198,6 +216,10 @@ int main() {
     {
         Scene& sc = collection.scenes[0];
         sc.name = "Scene";
+        int mw = GetSystemMetrics(SM_CXSCREEN), mh = GetSystemMetrics(SM_CYSCREEN);
+        sc.width = (mw > 0) ? mw : 1920;
+        sc.height = (mh > 0) ? mh : 1080;
+        sc.fps = 60;
         sc.camera.position = XMFLOAT3{0, 0, -5};
         sc.camera.target = XMFLOAT3{0, 0, 0};
         sc.camera.fov_deg = 60;
@@ -257,22 +279,61 @@ int main() {
         }
         if (!g_running) break;
 
+        Scene* scene = collection.active();
+
+        // 有效画布尺寸与帧率（跟随合成分辨率时取场景，否则取设置）
+        int eff_w = settings.canvas_width, eff_h = settings.canvas_height, eff_fps = settings.fps;
+        if (scene && settings.follow_scene_resolution) {
+            eff_w = scene->width; eff_h = scene->height; eff_fps = scene->fps;
+        }
+
         // 画布尺寸变化（录制中禁止）
-        if (!recorder.recording() &&
-            (settings.canvas_width != canvas_w || settings.canvas_height != canvas_h)) {
-            create_canvas(settings.canvas_width, settings.canvas_height);
+        if (!recorder.recording() && (eff_w != canvas_w || eff_h != canvas_h)) {
+            create_canvas(eff_w, eff_h);
         }
 
         ui_new_frame();
-        ui_build(ui_state, collection, queue, source_list, sources, all_textures, recorder, scene_srv, scene_tex, settings, history, mixer, update_info);
+        ui_build(ui_state, collection, queue, source_list, sources, all_textures, recorder, scene_srv, scene_tex, eff_w, eff_h, eff_fps, settings, history, mixer, update_info);
 
-        queue.drain_into(collection, sources, (float)canvas_w, (float)canvas_h, &history);
+        queue.drain_into(collection, sources, (float)canvas_w, (float)canvas_h, &history, ui_state.ui_gesture_active, dev);
 
-        Scene* scene = collection.active();
+        // 每帧精确结算一次媒体/浏览器源活动状态：收集活动场景及其可见嵌套合成中的所有可见源
+        std::unordered_set<MediaSource*> visible_media;
+        std::unordered_set<BrowserSource*> visible_browser;
+        {
+            Scene* root = collection.active();
+            if (root) {
+                std::vector<std::pair<Scene*, int>> stack;
+                stack.push_back({root, 0});
+                std::unordered_set<SceneId> visited;
+                while (!stack.empty()) {
+                    auto p = stack.back(); stack.pop_back();
+                    Scene* sc = p.first; int depth = p.second;
+                    if (depth > kMaxNestDepth) continue;
+                    if (!visited.insert(sc->id).second) continue;
+                    for (auto& l : sc->layers()) {
+                        if (!l->visible) continue;
+                        if (l->is_media && l->source) visible_media.insert(static_cast<MediaSource*>(l->source.get()));
+                        if (l->is_browser && l->source) visible_browser.insert(static_cast<BrowserSource*>(l->source.get()));
+                        if (l->is_comp && l->nested_scene_id != 0) {
+                            Scene* t = collection.find_scene(l->nested_scene_id);
+                            if (t) stack.push_back({t, depth + 1});
+                        }
+                    }
+                }
+            }
+        }
+        for (auto& s : collection.scenes)
+            for (auto& l : s.layers())
+                if (l->source) {
+                    if (l->is_media) static_cast<MediaSource*>(l->source.get())->set_active(visible_media.count(static_cast<MediaSource*>(l->source.get())) > 0);
+                    else if (l->is_browser) static_cast<BrowserSource*>(l->source.get())->set_active(visible_browser.count(static_cast<BrowserSource*>(l->source.get())) > 0);
+                }
+
         if (scene) {
             ScreenToWorldZ0 z0 = reference_z0((float)canvas_w, (float)canvas_h);
-            comp.render(ctx, scene_rtv, *scene, (float)canvas_w, (float)canvas_h);
-            recorder.capture_frame(ctx, scene_tex, &mixer, scene, z0);
+            comp.render(ctx, scene_rtv, collection, (float)canvas_w, (float)canvas_h);
+            recorder.capture_frame(ctx, scene_tex, &mixer, scene, &collection, z0);
 
             // 未录制或暂停时按本帧实际 dt 混音：保持电平表实时 + 排空环形缓冲，
             // 避免高刷屏抽空缓冲、也避免恢复时灌入暂停期间的过期声音
@@ -285,7 +346,7 @@ int main() {
                 if (af < 1) af = 1;
                 if (af > 4800) af = 4800;
                 std::vector<float> abuf(af * 2);
-                mixer.mix(scene, z0, af, abuf.data(), nullptr);
+                mixer.mix(scene, &collection, z0, af, abuf.data(), nullptr);
             }
         }
 
@@ -315,6 +376,9 @@ int main() {
     scene_srv->Release(); scene_rtv->Release(); scene_tex->Release();
     g_rtv->Release(); g_back_tex->Release(); g_swap->Release(); g_ctx->Release(); g_dev->Release();
     DestroyWindow(hwnd);
+    Gdiplus::GdiplusShutdown(gdiplus_token);
+    timeEndPeriod(1);
+    MFShutdown();
     CoUninitialize();
     return 0;
 }

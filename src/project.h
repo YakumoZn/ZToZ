@@ -21,6 +21,7 @@ std::string serialize_collection(SceneCollection& collection);
 
 // 从 JSON 字符串反序列化（源按 file_path/name 匹配已有源，不重新导入）
 bool deserialize_collection(const std::string& text, SceneCollection& collection,
-                            const std::vector<std::shared_ptr<Z2ZSource>>& source_list);
+                            const std::vector<std::shared_ptr<Z2ZSource>>& source_list,
+                            ID3D11Device* device);
 
 } // namespace z2z

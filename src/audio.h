@@ -46,11 +46,12 @@ private:
     static const size_t kRingFloats = 48000 * 2 * 4;  // 4 秒立体声
 };
 
-// 轻量级混音器：每帧混合场景内所有可见、未静音的音频图层。
+// 轻量级混音器：每帧混合场景内所有可见、未静音的音频图层；递归混入可见的嵌套合成。
 class AudioMixer {
 public:
     // frames：目标采样帧数；dst：输出立体声 float32；levels：可选回填（按音频图层顺序）
-    void mix(const Scene* scene, const ScreenToWorldZ0& z0, size_t frames, float* dst,
+    void mix(const Scene* scene, const SceneCollection* collection,
+             const ScreenToWorldZ0& z0, size_t frames, float* dst,
              std::vector<std::pair<float, float>>* levels);
 
     // 查询某音频图层的 L/R 峰值（内部平滑衰减，供电平表）
@@ -64,6 +65,9 @@ public:
                              float* lg, float* rg);
 
 private:
+    void mix_into(const Scene* scene, const SceneCollection* collection,
+                  const ScreenToWorldZ0& z0, size_t frames, float* dst,
+                  std::vector<std::pair<float, float>>* levels, int depth);
     WasapiAudioCapture* capture_for(AudioCaptureKind kind, const std::string& device_id);
     std::map<std::pair<int, std::string>, std::unique_ptr<WasapiAudioCapture>> captures_;
     std::unordered_map<LayerId, std::pair<float, float>> levels_;   // 峰值平滑衰减

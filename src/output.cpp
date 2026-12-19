@@ -29,6 +29,7 @@ bool FfmpegPipeOutput::start(const wchar_t* path, UINT width, UINT height, int f
 
     std::wstring ffmpeg_path;
     if (!find_ffmpeg(ffmpeg_path)) {
+        last_error_ = "ffmpeg.exe not found";
         std::printf("[output] ffmpeg.exe not found (install ffmpeg and add to PATH)\n");
         return false;
     }
@@ -90,6 +91,7 @@ bool FfmpegPipeOutput::start(const wchar_t* path, UINT width, UINT height, int f
 
     if (!CreateProcessW(ffmpeg_path.c_str(), cmd_buf.data(), nullptr, nullptr, TRUE, 0,
                         nullptr, nullptr, &si, &pi)) {
+        last_error_ = "failed to start ffmpeg";
         std::printf("[output] CreateProcessW failed (err=%lu)\n", GetLastError());
         CloseHandle(video_read);
         CloseHandle(video_write);
@@ -241,6 +243,7 @@ bool Recorder::start(const wchar_t* path, const AppSettings& settings) {
 
     for (int i = 0; i < 2; ++i) {
         if (FAILED(dev_->CreateTexture2D(&td, nullptr, &staging_[i]))) {
+            last_error_ = "create staging texture failed";
             std::printf("[output] create staging texture failed\n");
             for (int j = 0; j < 2; ++j) { if (staging_[j]) { staging_[j]->Release(); staging_[j] = nullptr; } }
             return false;
@@ -248,6 +251,7 @@ bool Recorder::start(const wchar_t* path, const AppSettings& settings) {
     }
 
     if (!output_.start(path, width_, height_, fps_, settings)) {
+        last_error_ = output_.last_error();
         for (int i = 0; i < 2; ++i) { if (staging_[i]) { staging_[i]->Release(); staging_[i] = nullptr; } }
         return false;
     }
@@ -293,7 +297,8 @@ void Recorder::toggle_pause() {
 }
 
 void Recorder::capture_frame(ID3D11DeviceContext* ctx, ID3D11Texture2D* scene_tex,
-                             AudioMixer* mixer, const Scene* scene, const ScreenToWorldZ0& z0) {
+                             AudioMixer* mixer, const Scene* scene,
+                             const SceneCollection* collection, const ScreenToWorldZ0& z0) {
     if (!started_ || paused_) return;   // 暂停期间不推视频/音频
 
     // 固定节拍器：高刷屏下只在 1/fps 时间片捕获
@@ -320,7 +325,7 @@ void Recorder::capture_frame(ID3D11DeviceContext* ctx, ID3D11Texture2D* scene_te
             if (enqueued && mixer && scene) {
                 size_t af = 48000 / fps_;
                 std::vector<float> abuf(af * 2);
-                mixer->mix(scene, z0, af, abuf.data(), nullptr);
+                mixer->mix(scene, collection, z0, af, abuf.data(), nullptr);
                 output_.push_audio(abuf.data(), af);
             }
         }

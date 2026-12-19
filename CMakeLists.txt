@@ -22,6 +22,10 @@ add_executable(z2z_render
     src/i18n.cpp
     src/audio.cpp
     src/updater.cpp
+    src/text_source.cpp
+    src/media_source.cpp
+    src/browser_source.cpp
+    src/browser_installer.cpp
     src/z2z.rc
     ${IMGUI_DIR}/imgui.cpp
     ${IMGUI_DIR}/imgui_draw.cpp
@@ -34,8 +38,8 @@ add_executable(z2z_render
 target_include_directories(z2z_render PRIVATE src ${IMGUI_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
 
 if(MSVC)
-    # 源码为 UTF-8（含中文注释）；_CRT_SECURE_NO_WARNINGS 抑制 ImGui 的 sprintf 类告警
-    target_compile_options(z2z_render PRIVATE /utf-8 /D_CRT_SECURE_NO_WARNINGS)
+    # 源码为 UTF-8（含中文注释）；_CRT_SECURE_NO_WARNINGS 抑制 ImGui 的 sprintf 类告警；/O2 发布优化
+    target_compile_options(z2z_render PRIVATE /utf-8 /D_CRT_SECURE_NO_WARNINGS /O2)
 endif()
 
 target_link_libraries(z2z_render PRIVATE
@@ -50,4 +54,9 @@ target_link_libraries(z2z_render PRIVATE
     shell32
     gdi32
     winhttp
+    gdiplus
+    mfplat
+    mfreadwrite
+    mfuuid
+    winmm
 )

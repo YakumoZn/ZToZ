@@ -25,6 +25,8 @@ public:
     void end_read(SharedFrameSlot* slot) { swap_.end_read(slot); }
     bool active() const { return active_.load(); }
     HRESULT last_acquire_hr() const { return swap_.last_acquire_hr(); }
+    UINT width() const { return width_; }
+    UINT height() const { return height_; }
 
 private:
     void capture_loop();
@@ -69,7 +71,10 @@ public:
         }
         srv = slot->srvB;
         current_ = slot;
-        if (!logged_ok_) { std::printf("[capture] first frame read OK\n"); logged_ok_ = true; }
+        if (!logged_ok_) {
+            width = (int)capture_.width(); height = (int)capture_.height();   // 同步真实桌面尺寸
+            std::printf("[capture] first frame read OK\n"); logged_ok_ = true;
+        }
         return S_OK;
     }
     void end_read() override {

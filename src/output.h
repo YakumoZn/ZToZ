@@ -66,10 +66,12 @@ public:
     void push_audio(const float* samples, size_t frames);
     bool recording() const override { return running_.load(); }
     uint64_t frame_count() const override { return frames_written_.load(); }
+    const std::string& last_error() const { return last_error_; }
 private:
     void writer_loop();
     void audio_writer_loop();
 
+    std::string last_error_;                            // 最近一次启动失败原因
     HANDLE video_pipe_write_ = INVALID_HANDLE_VALUE;  // 视频写线程独占
     HANDLE proc_ = nullptr;                            // FFmpeg 进程（主线程独占）
     std::thread video_thread_;
@@ -98,15 +100,18 @@ public:
     bool paused() const { return paused_; }
     void capture_frame(ID3D11DeviceContext* ctx, ID3D11Texture2D* scene_tex,
                        class AudioMixer* mixer, const class Scene* scene,
+                       const class SceneCollection* collection,
                        const struct ScreenToWorldZ0& z0);
     bool recording() const { return started_; }
     uint64_t frame_count() const { return output_.frame_count(); }
     float elapsed_seconds() const;
     const std::wstring& current_path() const { return current_path_; }
+    const std::string& last_error() const { return last_error_; }
 private:
     ID3D11Device* dev_ = nullptr;
     UINT width_ = 0, height_ = 0;
     int fps_ = 60;
+    std::string last_error_;         // 最近一次启动失败原因
     ID3D11Texture2D* staging_[2] = {nullptr, nullptr};
     int cur_ = 0;
     bool first_frame_ = true;

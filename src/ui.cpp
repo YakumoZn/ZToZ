@@ -7,6 +7,10 @@
 #include "output.h"
 #include "capture.h"
 #include "window_capture.h"
+#include "text_source.h"
+#include "media_source.h"
+#include "browser_source.h"
+#include "browser_installer.h"
 #include "i18n.h"
 #include "version.h"
 #include <commdlg.h>
@@ -15,6 +19,7 @@
 #include <objbase.h>
 #include <cstdio>
 #include <cstring>
+#include <cmath>
 #include <algorithm>
 #include <ctime>
 #include <cwchar>
@@ -104,7 +109,7 @@ static std::wstring ensure_z2z_ext(const std::wstring& p) {
 }
 
 // 前置声明（定义在文件后部）
-static void open_add_scene(UIState& st, const SceneCollection& collection);
+static void open_comp_modal(UIState& st, const SceneCollection& collection, int edit_scene);
 
 // 文件夹选择（IFileOpenDialog + FOS_PICKFOLDERS）
 static bool pick_folder(std::wstring& out) {
@@ -180,6 +185,7 @@ static LayerId g_drag_layer = 0;
 static bool g_drag_has_prev = false;
 static DirectX::XMFLOAT3 g_drag_prev_world{0, 0, 0};
 static std::wstring g_last_project_path;
+static bool g_cam_drag = false;   // 右键拖摄像机手势
 
 static float layer_view_z(const Layer& l, const Scene* scene, const DirectX::XMMATRIX& view, const ScreenToWorldZ0& z0) {
     using namespace DirectX;
@@ -219,7 +225,7 @@ static Layer* pick_layer(Scene& scene, float cx, float cy, float ndc_x, float nd
     for (const auto& seg : segs) {
         if (seg.type == Segment::Type::Single2D) {
             Layer* l = seg.single.get();
-            if (!l->visible || !l->source) continue;
+            if (!l->visible || (!l->source && !l->is_comp)) continue;
             XMMATRIX inv = XMMatrixInverse(nullptr, l->screen_matrix_with_parent(&scene));
             XMVECTOR local = XMVector3TransformCoord(XMVectorSet(cx, cy, 0, 1), inv);
             float lx = XMVectorGetX(local), ly = XMVectorGetY(local);
@@ -231,7 +237,7 @@ static Layer* pick_layer(Scene& scene, float cx, float cy, float ndc_x, float nd
                     return layer_view_z(*a, &scene, view, z0) < layer_view_z(*b, &scene, view, z0);
                 });
             for (auto& l : group) {
-                if (!l->visible || !l->source) continue;
+                if (!l->visible || (!l->source && !l->is_comp)) continue;
                 XMMATRIX world = l->world_matrix_with_parent(&scene, z0);
                 XMMATRIX invW = XMMatrixInverse(nullptr, world);
                 XMVECTOR lo = XMVector3TransformCoord(origin, invW);
@@ -369,8 +375,39 @@ static Layer* pick_audio(Scene& scene, float cx, float cy, const SceneCamera& ca
     return nullptr;
 }
 
+static std::vector<float> g_snap_guides_x, g_snap_guides_y;
+
+// 2D 拖动吸附：返回吸附后的 x/y，并记录本帧参考线（画布坐标）
+static void snap_2d(Scene& scene, LayerId self_id, float& x, float& y, float w, float h, float cw, float ch) {
+    const float TH = 8.0f;
+    std::vector<float> vlines = {0.0f, cw * 0.5f, cw};
+    std::vector<float> hlines = {0.0f, ch * 0.5f, ch};
+    for (auto& o : scene.layers()) {
+        if (o->id == self_id || o->is_3d || o->is_null || o->is_audio || !o->visible) continue;
+        vlines.push_back(o->x); vlines.push_back(o->x + o->w * 0.5f); vlines.push_back(o->x + o->w);
+        hlines.push_back(o->y); hlines.push_back(o->y + o->h * 0.5f); hlines.push_back(o->y + o->h);
+    }
+    float best_dx = 0.0f; bool found_x = false; float guide_x = 0.0f;
+    for (float key : {x, x + w * 0.5f, x + w}) {
+        for (float line : vlines) {
+            float d = line - key;
+            if (!found_x || std::fabs(d) < std::fabs(best_dx)) { found_x = true; best_dx = d; guide_x = line; }
+        }
+    }
+    if (found_x && std::fabs(best_dx) <= TH) { x += best_dx; g_snap_guides_x.push_back(guide_x); }
+    float best_dy = 0.0f; bool found_y = false; float guide_y = 0.0f;
+    for (float key : {y, y + h * 0.5f, y + h}) {
+        for (float line : hlines) {
+            float d = line - key;
+            if (!found_y || std::fabs(d) < std::fabs(best_dy)) { found_y = true; best_dy = d; guide_y = line; }
+        }
+    }
+    if (found_y && std::fabs(best_dy) <= TH) { y += best_dy; g_snap_guides_y.push_back(guide_y); }
+}
+
 static void build_preview_panel(UIState& st, Scene& scene, CompositionCommandQueue& queue,
-                                ID3D11ShaderResourceView* scene_srv, int canvas_w, int canvas_h) {
+                                ID3D11ShaderResourceView* scene_srv, int canvas_w, int canvas_h,
+                                const AppSettings& settings) {
     using namespace DirectX;
     ImGui::Begin(tr("panel.preview"), nullptr, kFixedFlags);
     ImVec2 avail = ImGui::GetContentRegionAvail();
@@ -410,8 +447,14 @@ static void build_preview_panel(UIState& st, Scene& scene, CompositionCommandQue
                 if (!l->is_3d) {
                     float scx = canvas_w / img_size.x;
                     float scy = canvas_h / img_size.y;
+                    float nx = l->x + d.x * scx;
+                    float ny = l->y + d.y * scy;
+                    g_snap_guides_x.clear(); g_snap_guides_y.clear();
+                    if (settings.snap_2d && !ImGui::GetIO().KeyAlt) {
+                        snap_2d(scene, l->id, nx, ny, l->w, l->h, (float)canvas_w, (float)canvas_h);
+                    }
                     CompositionCommand c; c.type = CompositionCommand::Type::Set2D; c.layer = l->id;
-                    c.x = l->x + d.x * scx; c.y = l->y + d.y * scy;
+                    c.x = nx; c.y = ny;
                     c.w = l->w; c.h = l->h; c.rot = l->rot_deg;
                     queue.push(c);
                 } else {
@@ -437,16 +480,28 @@ static void build_preview_panel(UIState& st, Scene& scene, CompositionCommandQue
                 }
             }
         }
-        if (ImGui::IsMouseReleased(ImGuiMouseButton_Left)) { g_drag_layer = 0; g_drag_has_prev = false; }
+        if (ImGui::IsMouseReleased(ImGuiMouseButton_Left)) { g_drag_layer = 0; g_drag_has_prev = false; g_snap_guides_x.clear(); g_snap_guides_y.clear(); }
 
-        // 选中高亮（空对象画十字，3D 音频画青色标记，普通图层画边界框）
+        // 吸附参考线（仅 UI 覆盖层）
+        ImDrawList* sdl = ImGui::GetWindowDrawList();
+        for (float gx : g_snap_guides_x) {
+            float sx = img_min.x + gx / canvas_w * img_size.x;
+            sdl->AddLine(ImVec2(sx, img_min.y), ImVec2(sx, img_min.y + img_size.y), IM_COL32(0, 220, 255, 180), 1.0f);
+        }
+        for (float gy : g_snap_guides_y) {
+            float sy = img_min.y + gy / canvas_h * img_size.y;
+            sdl->AddLine(ImVec2(img_min.x, sy), ImVec2(img_min.x + img_size.x, sy), IM_COL32(0, 220, 255, 180), 1.0f);
+        }
+
+        // 选中高亮（空对象画十字，仅 3D 音频画青色声波标记，普通图层画边界框；2D 音频不画）
         if (st.selected != 0 && !st.camera_selected) {
             auto l = scene.layer(st.selected);
             if (l) {
                 if (l->is_null) {
                     draw_null_marker(l.get(), &scene, scene.camera, aspect, z0, img_min, img_size, canvas_w, canvas_h);
-                } else if (l->is_audio && l->is_3d) {
-                    draw_audio_marker(l.get(), &scene, scene.camera, aspect, z0, img_min, img_size, canvas_w, canvas_h);
+                } else if (l->is_audio) {
+                    if (l->is_3d)
+                        draw_audio_marker(l.get(), &scene, scene.camera, aspect, z0, img_min, img_size, canvas_w, canvas_h);
                 } else {
                     draw_layer_outline(l.get(), &scene, scene.camera, aspect, z0, img_min, img_size, canvas_w, canvas_h);
                 }
@@ -484,6 +539,7 @@ static void build_preview_panel(UIState& st, Scene& scene, CompositionCommandQue
             c.cam_pos = pos; c.cam_tgt = tgt; c.fov = scene.camera.fov_deg;
             queue.push(c);
         }
+        g_cam_drag = hovering && ImGui::IsMouseDragging(ImGuiMouseButton_Right);
     }
     ImGui::End();
 }
@@ -504,25 +560,33 @@ static void build_scenes_panel(UIState& st, SceneCollection& collection, Composi
                 queue.push(c); st.selected = 0; st.camera_selected = false;
             }
         }
+        // 右键上下文菜单
+        if (ImGui::BeginPopupContextItem()) {
+            if (ImGui::MenuItem(tr("scene.comp_settings"))) {
+                open_comp_modal(st, collection, i);
+            }
+            if (ImGui::MenuItem(tr("scene.rename"))) {
+                st.rename_scene_index = i;
+                snprintf(st.rename_scene_name, sizeof(st.rename_scene_name), "%s", collection.scenes[i].name.c_str());
+                st.rename_scene_focus = true;
+                st.show_rename_scene = true;
+            }
+            if (ImGui::MenuItem(tr("scene.duplicate"))) {
+                CompositionCommand c; c.type = CompositionCommand::Type::DuplicateScene; c.index = i;
+                queue.push(c); st.selected = 0; st.camera_selected = false;
+            }
+            bool last = ((int)collection.scenes.size() <= 1);
+            if (ImGui::MenuItem(tr("scene.delete"), nullptr, false, !last)) {
+                CompositionCommand c; c.type = CompositionCommand::Type::DeleteScene; c.index = i;
+                queue.push(c); st.selected = 0; st.camera_selected = false;
+            }
+            ImGui::EndPopup();
+        }
         ImGui::PopID();
     }
 
-    char buf[128];
-    memset(buf, 0, sizeof(buf));
-    strncpy(buf, collection.scenes[collection.active_index].name.c_str(), sizeof(buf) - 1);
-    if (ImGui::InputText(tr("scene.rename"), buf, sizeof(buf))) {
-        CompositionCommand c; c.type = CompositionCommand::Type::RenameScene;
-        c.index = collection.active_index; c.name = buf;
-        queue.push(c);
-    }
-
-    if (ImGui::Button(tr("scene.new"))) {
-        open_add_scene(st, collection);
-    }
-    ImGui::SameLine();
-    if (ImGui::Button(tr("scene.delete"))) {
-        CompositionCommand c; c.type = CompositionCommand::Type::DeleteScene; c.index = collection.active_index;
-        queue.push(c); st.selected = 0; st.camera_selected = false;
+    if (ImGui::Button(tr("scene.new"), ImVec2(-1.0f, 0.0f))) {
+        open_comp_modal(st, collection, -1);
     }
 
     // 场景集合导出/导入（.z2z 工程）
@@ -564,7 +628,8 @@ static void build_scenes_panel(UIState& st, SceneCollection& collection, Composi
 }
 
 // ---- Layers ----
-static void build_layers_panel(UIState& st, Scene& scene, CompositionCommandQueue& queue,
+static void build_layers_panel(UIState& st, Scene& scene, SceneCollection& collection,
+                               CompositionCommandQueue& queue,
                                std::vector<std::shared_ptr<Z2ZSource>>& sources,
                                SourceRegistry& registry,
                                std::vector<ID3D11ShaderResourceView*>& textures) {
@@ -646,15 +711,46 @@ static void build_layers_panel(UIState& st, Scene& scene, CompositionCommandQueu
             CompositionCommand c; c.type = CompositionCommand::Type::AddNull; c.name = tr("null.default_name");
             queue.push(c);
         }
-        if (ImGui::MenuItem(tr("add.audio_loopback"))) {
+        if (ImGui::MenuItem(tr("add.audio_capture"))) {
             CompositionCommand c; c.type = CompositionCommand::Type::AddAudio;
-            c.audio_kind = AudioCaptureKind::DesktopLoopback; c.name = tr("audio.loopback");
+            c.audio_kind = AudioCaptureKind::DesktopLoopback; c.name = tr("add.audio_capture");
             queue.push(c);
         }
-        if (ImGui::MenuItem(tr("add.audio_microphone"))) {
-            CompositionCommand c; c.type = CompositionCommand::Type::AddAudio;
-            c.audio_kind = AudioCaptureKind::Microphone; c.name = tr("audio.microphone");
+        if (ImGui::MenuItem(tr("add.solid"))) {
+            CompositionCommand c; c.type = CompositionCommand::Type::AddSolid;
+            c.name = tr("add.solid");
+            c.solid_color[0] = 1.0f; c.solid_color[1] = 1.0f; c.solid_color[2] = 1.0f; c.solid_color[3] = 1.0f;
             queue.push(c);
+        }
+        if (ImGui::MenuItem(tr("add.text"))) {
+            CompositionCommand c; c.type = CompositionCommand::Type::AddText;
+            c.name = tr("add.text");
+            queue.push(c);
+        }
+        if (ImGui::MenuItem(tr("add.media"))) {
+            st.import_media_requested = true;
+        }
+        if (ImGui::MenuItem(tr("add.browser"))) {
+            CompositionCommand c; c.type = CompositionCommand::Type::AddBrowser;
+            c.name = tr("add.browser");
+            queue.push(c);
+        }
+        // 合成（嵌套场景）二级菜单：过滤当前场景自身与会导致循环嵌套的场景
+        if (ImGui::BeginMenu(tr("add.comp"))) {
+            bool any = false;
+            SceneId cur_id = scene.id;
+            for (auto& s : collection.scenes) {
+                if (s.id == cur_id) continue;
+                if (collection.would_create_scene_cycle(cur_id, s.id)) continue;
+                any = true;
+                if (ImGui::MenuItem(s.name.c_str())) {
+                    CompositionCommand c; c.type = CompositionCommand::Type::AddComp;
+                    c.nested_scene = s.id; c.name = s.name;
+                    queue.push(c);
+                }
+            }
+            if (!any) ImGui::TextDisabled("%s", tr("add.comp_none"));
+            ImGui::EndMenu();
         }
         ImGui::Separator();
         if (ImGui::BeginMenu(tr("add.existing_sources"))) {
@@ -679,11 +775,32 @@ static void build_layers_panel(UIState& st, Scene& scene, CompositionCommandQueu
             queue.push(c);
         }
     }
+
+    // 媒体源选择延后到弹窗关闭后执行
+    if (st.import_media_requested) {
+        st.import_media_requested = false;
+        wchar_t path[MAX_PATH] = {};
+        OPENFILENAMEW ofn{};
+        ofn.lStructSize = sizeof(ofn);
+        ofn.hwndOwner = g_hwnd;
+        ofn.lpstrFile = path;
+        ofn.nMaxFile = MAX_PATH;
+        ofn.lpstrFilter = L"Media\0*.mp4;*.mkv;*.mov;*.avi;*.wmv;*.webm;*.mp3;*.wav;*.m4a;*.flac\0All Files\0*.*\0";
+        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+        if (GetOpenFileNameW(&ofn)) {
+            MediaProps mp;
+            mp.file_path = to_utf8(path);
+            CompositionCommand c; c.type = CompositionCommand::Type::AddMedia;
+            c.media_props = mp;
+            c.name = "Media";
+            queue.push(c);
+        }
+    }
 }
 
 // ---- Properties ----
 static void build_audio_panel(UIState& st, Layer* l, Scene& scene, CompositionCommandQueue& queue,
-                              AudioMixer& mixer, const AppSettings& settings) {
+                              AudioMixer& mixer, int canvas_w, int canvas_h) {
     // 采集类型
     const char* kinds[] = {tr("audio.loopback"), tr("audio.microphone")};
     int kidx = (l->audio_kind == AudioCaptureKind::Microphone) ? 1 : 0;
@@ -769,15 +886,270 @@ static void build_audio_panel(UIState& st, Layer* l, Scene& scene, CompositionCo
         }
         float lg, rg;
         AudioMixer::spatial_gain(l, &scene,
-            reference_z0((float)settings.canvas_width, (float)settings.canvas_height), &lg, &rg);
+            reference_z0((float)canvas_w, (float)canvas_h), &lg, &rg);
         ImGui::Text(tr("audio.gain"), lg, rg);
     }
 }
 
-static void build_properties_panel(UIState& st, Scene& scene, CompositionCommandQueue& queue,
+// 文本图层属性面板（OBS 风格核心设置，走命令队列支持撤销）
+static void build_text_panel(Layer* l, CompositionCommandQueue& queue) {
+    static const char* kFonts[] = {
+        "Microsoft YaHei", "SimSun", "SimHei", "KaiTi", "FangSong",
+        "Arial", "Times New Roman", "Consolas", "Courier New"
+    };
+    static const int kFontCount = 9;
+
+    TextProps p = l->text_props;
+    bool changed = false;
+
+    // 字体（常用快捷下拉 + 自定义输入）
+    int font_sel = -1;
+    for (int i = 0; i < kFontCount; ++i)
+        if (p.font_name == kFonts[i]) { font_sel = i; break; }
+    bool font_custom = (font_sel < 0);
+    if (ImGui::BeginCombo(tr("text.font"), p.font_name.c_str())) {
+        if (ImGui::Selectable(tr("text.font_custom"), font_custom)) { font_custom = true; changed = true; }
+        for (int i = 0; i < kFontCount; ++i) {
+            if (ImGui::Selectable(kFonts[i], font_sel == i)) { p.font_name = kFonts[i]; font_custom = false; changed = true; }
+        }
+        ImGui::EndCombo();
+    }
+    if (font_custom) {
+        char fbuf[128];
+        memset(fbuf, 0, sizeof(fbuf));
+        strncpy(fbuf, p.font_name.c_str(), sizeof(fbuf) - 1);
+        if (ImGui::InputText(tr("text.font_name"), fbuf, sizeof(fbuf))) { p.font_name = fbuf; changed = true; }
+    }
+
+    if (ImGui::SliderInt(tr("text.size"), &p.font_size, 12, 256)) changed = true;
+    if (ImGui::Checkbox(tr("text.bold"), &p.bold)) changed = true;
+    ImGui::SameLine();
+    if (ImGui::Checkbox(tr("text.italic"), &p.italic)) changed = true;
+
+    // 内容：多行文本，或「从文件读取」每秒热更新
+    if (ImGui::Checkbox(tr("text.read_file"), &p.read_from_file)) changed = true;
+    if (p.read_from_file) {
+        char fbuf[512];
+        memset(fbuf, 0, sizeof(fbuf));
+        strncpy(fbuf, p.file_path.c_str(), sizeof(fbuf) - 1);
+        if (ImGui::InputText(tr("text.file"), fbuf, sizeof(fbuf))) { p.file_path = fbuf; changed = true; }
+        ImGui::SameLine();
+        if (ImGui::Button(tr("text.browse"))) {
+            wchar_t path[MAX_PATH] = {};
+            OPENFILENAMEW ofn{};
+            ofn.lStructSize = sizeof(ofn);
+            ofn.hwndOwner = g_hwnd;
+            ofn.lpstrFile = path;
+            ofn.nMaxFile = MAX_PATH;
+            ofn.lpstrFilter = L"Text (*.txt)\0*.txt\0All Files (*.*)\0*.*\0";
+            ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+            if (GetOpenFileNameW(&ofn)) { p.file_path = to_utf8(path); changed = true; }
+        }
+    } else {
+        // 标签单独放上方，文本框占满整行宽度，避免右侧标签被截断
+        ImGui::Text("%s", tr("text.content"));
+        std::string buf = p.text;
+        size_t cap = buf.size() + 64;
+        if (cap < 1024) cap = 1024;
+        buf.resize(cap);
+        if (ImGui::InputTextMultiline("##text_body", &buf[0], buf.size(), ImVec2(-1.0f, 90.0f))) {
+            p.text = buf.c_str();
+            changed = true;
+        }
+    }
+
+    // 自定义文本区（默认关闭：画布随文字自动撑开）
+    if (ImGui::Checkbox(tr("text.custom_extents"), &p.custom_extents)) changed = true;
+    if (p.custom_extents) {
+        if (ImGui::DragInt(tr("text.extents_w"), &p.extents_w, 1.0f, 1, 16384)) changed = true;
+        if (ImGui::DragInt(tr("text.extents_h"), &p.extents_h, 1.0f, 1, 16384)) changed = true;
+        if (ImGui::Checkbox(tr("text.word_wrap"), &p.word_wrap)) changed = true;
+    }
+
+    if (ImGui::ColorEdit4(tr("text.color"), p.color)) changed = true;
+    if (ImGui::Checkbox(tr("text.antialias"), &p.antialias)) changed = true;
+
+    const char* aligns[] = {tr("text.align_left"), tr("text.align_center"), tr("text.align_right")};
+    if (ImGui::Combo(tr("text.align"), &p.align, aligns, 3)) changed = true;
+
+    if (ImGui::Checkbox(tr("text.outline"), &p.outline)) changed = true;
+    if (p.outline) {
+        if (ImGui::SliderInt(tr("text.outline_size"), &p.outline_size, 1, 20)) changed = true;
+        if (ImGui::ColorEdit4(tr("text.outline_color"), p.outline_color)) changed = true;
+    }
+
+    if (ImGui::ColorEdit4(tr("text.background_color"), p.bg_color)) changed = true;
+
+    if (changed) {
+        CompositionCommand c; c.type = CompositionCommand::Type::SetText; c.layer = l->id;
+        c.text_props = p;
+        queue.push(c);
+    }
+}
+
+// 媒体源属性面板（OBS 风格核心设置，走命令队列支持撤销）
+static void build_media_panel(Layer* l, CompositionCommandQueue& queue) {
+    MediaProps p = l->media_props;
+    bool changed = false;
+    MediaSource* ms = dynamic_cast<MediaSource*>(l->source.get());
+
+    char fbuf[512];
+    memset(fbuf, 0, sizeof(fbuf));
+    strncpy(fbuf, p.file_path.c_str(), sizeof(fbuf) - 1);
+    if (ImGui::InputText(tr("media.file"), fbuf, sizeof(fbuf))) { p.file_path = fbuf; changed = true; }
+    ImGui::SameLine();
+    if (ImGui::Button(tr("text.browse"))) {
+        wchar_t path[MAX_PATH] = {};
+        OPENFILENAMEW ofn{};
+        ofn.lStructSize = sizeof(ofn);
+        ofn.hwndOwner = g_hwnd;
+        ofn.lpstrFile = path;
+        ofn.nMaxFile = MAX_PATH;
+        ofn.lpstrFilter = L"Media\0*.mp4;*.mkv;*.mov;*.avi;*.wmv;*.webm;*.mp3;*.wav;*.m4a;*.flac\0All Files\0*.*\0";
+        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+        if (GetOpenFileNameW(&ofn)) { p.file_path = to_utf8(path); changed = true; }
+    }
+
+    if (ImGui::Checkbox(tr("media.loop"), &p.loop)) changed = true;
+    if (ImGui::Checkbox(tr("media.restart"), &p.restart_on_activate)) changed = true;
+    if (ImGui::Checkbox(tr("media.hw"), &p.hardware_decode)) changed = true;
+    if (ImGui::Checkbox(tr("media.clear_on_end"), &p.clear_on_end)) changed = true;
+    if (ImGui::Checkbox(tr("media.close_when_inactive"), &p.close_when_inactive)) changed = true;
+
+    float speed = p.speed * 100.0f;
+    if (ImGui::SliderFloat(tr("media.speed"), &speed, 25.0f, 200.0f, "%.0f%%")) { p.speed = speed / 100.0f; changed = true; }
+
+    if (ms) {
+        if (ImGui::Button(ms->playing() ? tr("media.pause") : tr("media.play"))) ms->toggle_play();
+        ImGui::SameLine();
+        if (ImGui::Button(tr("media.replay"))) ms->restart();
+
+        double dur = ms->duration();
+        double pos = ms->position();
+        if (dur > 0.0) {
+            float seek = (float)pos;
+            if (ImGui::SliderFloat(tr("media.position"), &seek, 0.0f, (float)dur, "%.1f")) {
+                ms->seek((double)seek);
+            }
+        } else {
+            ImGui::Text("%.1fs", pos);
+        }
+    }
+
+    float vol = p.volume * 100.0f;
+    if (ImGui::SliderFloat(tr("audio.volume"), &vol, 0.0f, 200.0f, "%.0f%%")) { p.volume = vol / 100.0f; changed = true; }
+    if (ImGui::Checkbox(tr("audio.muted"), &p.muted)) changed = true;
+
+    if (ms) {
+        float ml = 0.0f, mr = 0.0f;
+        ms->get_level(ml, mr);
+        ImGui::Text("L"); ImGui::SameLine();
+        ImGui::ProgressBar(ml, ImVec2(-1.0f, 12.0f), "");
+        ImGui::Text("R"); ImGui::SameLine();
+        ImGui::ProgressBar(mr, ImVec2(-1.0f, 12.0f), "");
+    }
+
+    if (changed) {
+        CompositionCommand c; c.type = CompositionCommand::Type::SetMedia; c.layer = l->id;
+        c.media_props = p;
+        queue.push(c);
+    }
+}
+
+static void build_browser_panel(Layer* l, CompositionCommandQueue& queue) {
+    BrowserProps p = l->browser_props;
+    bool changed = false;
+    BrowserSource* bs = dynamic_cast<BrowserSource*>(l->source.get());
+
+    if (bs && !bs->available()) {
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextColored(ImVec4(1, 0.9f, 0.2f, 1), "%s", tr("browser.not_installed"));
+        ImGui::PopTextWrapPos();
+
+        BrowserInstallState ist = browser_install_snapshot();
+        if (ist.status == BrowserInstallStatus::Idle || ist.status == BrowserInstallStatus::Failed) {
+            if (ImGui::Button(tr("browser.download"))) browser_install_start();
+            ImGui::SameLine();
+            if (ImGui::Button(tr("browser.manual_download"))) {
+                std::wstring page(kBrowserModuleReleasePage, kBrowserModuleReleasePage + strlen(kBrowserModuleReleasePage));
+                ShellExecuteW(nullptr, L"open", page.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            }
+            if (ist.status == BrowserInstallStatus::Failed && !ist.error.empty())
+                ImGui::TextWrapped("%s %s", tr("browser.install_failed"), ist.error.c_str());
+        } else if (ist.status == BrowserInstallStatus::Downloading) {
+            float frac = ist.total_bytes > 0 ? (float)((double)ist.downloaded_bytes / (double)ist.total_bytes) : 0.0f;
+            ImGui::ProgressBar(frac, ImVec2(-1, 0));
+            if (ist.total_bytes > 0)
+                ImGui::Text("%.1f / %.1f MB", ist.downloaded_bytes / 1048576.0, ist.total_bytes / 1048576.0);
+            else
+                ImGui::Text("%.1f MB", ist.downloaded_bytes / 1048576.0);
+            if (ImGui::Button(tr("browser.cancel"))) browser_install_cancel();
+        } else if (ist.status == BrowserInstallStatus::Extracting) {
+            ImGui::Text("%s", tr("browser.extracting"));
+        }
+    }
+
+    if (ImGui::Checkbox(tr("browser.local_file"), &p.local_file)) changed = true;
+    char buf[1024];
+    if (p.local_file) {
+        memset(buf, 0, sizeof(buf)); strncpy(buf, p.url.c_str(), sizeof(buf) - 1);
+        if (ImGui::InputText(tr("browser.file"), buf, sizeof(buf))) { p.url = buf; changed = true; }
+        ImGui::SameLine();
+        if (ImGui::Button(tr("text.browse"))) {
+            wchar_t path[MAX_PATH] = {};
+            OPENFILENAMEW ofn{}; ofn.lStructSize = sizeof(ofn); ofn.hwndOwner = g_hwnd;
+            ofn.lpstrFile = path; ofn.nMaxFile = MAX_PATH;
+            ofn.lpstrFilter = L"HTML\0*.html;*.htm\0All Files\0*.*\0";
+            ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+            if (GetOpenFileNameW(&ofn)) { p.url = to_utf8(path); changed = true; }
+        }
+    } else {
+        memset(buf, 0, sizeof(buf)); strncpy(buf, p.url.c_str(), sizeof(buf) - 1);
+        if (ImGui::InputText(tr("browser.url"), buf, sizeof(buf))) { p.url = buf; changed = true; }
+    }
+
+    if (ImGui::DragInt(tr("browser.width"), &p.width, 1.0f, 64, 4096)) changed = true;
+    if (ImGui::DragInt(tr("browser.height"), &p.height, 1.0f, 64, 4096)) changed = true;
+
+    if (ImGui::Checkbox(tr("browser.control_audio"), &p.control_audio)) changed = true;
+    if (p.control_audio) {
+        float vol = p.volume * 100.0f;
+        if (ImGui::SliderFloat(tr("audio.volume"), &vol, 0.0f, 200.0f, "%.0f%%")) { p.volume = vol / 100.0f; changed = true; }
+        if (ImGui::Checkbox(tr("audio.muted"), &p.muted)) changed = true;
+        if (bs) { float ml = 0, mr = 0; bs->get_level(ml, mr);
+            ImGui::Text("L"); ImGui::SameLine(); ImGui::ProgressBar(ml, ImVec2(-1, 12), "");
+            ImGui::Text("R"); ImGui::SameLine(); ImGui::ProgressBar(mr, ImVec2(-1, 12), ""); }
+    }
+
+    if (ImGui::Checkbox(tr("browser.custom_fps"), &p.use_custom_fps)) changed = true;
+    if (p.use_custom_fps) { if (ImGui::DragInt(tr("browser.fps"), &p.fps, 1.0f, 1, 60)) changed = true; }
+
+    ImGui::Text("%s", tr("browser.custom_css"));
+    std::string css = p.custom_css; size_t cap = css.size() + 64; if (cap < 2048) cap = 2048; css.resize(cap);
+    if (ImGui::InputTextMultiline("##css", &css[0], css.size(), ImVec2(-1, 70))) { p.custom_css = css.c_str(); changed = true; }
+
+    if (ImGui::Checkbox(tr("browser.shutdown_inactive"), &p.shutdown_when_inactive)) changed = true;
+    if (ImGui::Checkbox(tr("browser.refresh_on_activate"), &p.refresh_on_activate)) changed = true;
+
+    if (changed) { CompositionCommand c; c.type = CompositionCommand::Type::SetBrowser; c.layer = l->id; c.browser_props = p; queue.push(c); }
+    if (bs && ImGui::Button(tr("browser.reload"))) bs->reload();
+}
+
+static void build_properties_panel(UIState& st, Scene& scene, SceneCollection& collection,
+                                   CompositionCommandQueue& queue,
                                    const std::vector<std::shared_ptr<Z2ZSource>>& sources,
-                                   AudioMixer& mixer, const AppSettings& settings) {
+                                   AudioMixer& mixer, int canvas_w, int canvas_h) {
     ImGui::Begin(tr("panel.properties"), nullptr, kFixedFlags);
+
+    // 浏览器模块安装完成 → 免重启热生效：重新初始化所有 !available() 的 BrowserSource
+    if (browser_install_consume_done()) {
+        for (auto& s : collection.scenes)
+            for (auto& lay : s.layers())
+                if (lay->is_browser && lay->source) {
+                    auto* bs = static_cast<BrowserSource*>(lay->source.get());
+                    if (!bs->available()) bs->init(g_dev, lay->browser_props);
+                }
+    }
 
     if (st.camera_selected) {
         DirectX::XMFLOAT3 pos = scene.camera.position;
@@ -816,6 +1188,46 @@ static void build_properties_panel(UIState& st, Scene& scene, CompositionCommand
         ImGui::TextDisabled("%s", tr("prop.null"));
     } else if (l->is_audio) {
         ImGui::TextDisabled("%s", tr("audio.layer"));
+    } else if (l->is_solid) {
+        // 纯色：ColorEdit4 修改颜色与透明度（走命令队列，支持撤销）
+        float col[4] = {l->solid_color[0], l->solid_color[1], l->solid_color[2], l->solid_color[3]};
+        if (ImGui::ColorEdit4(tr("solid.color"), col)) {
+            CompositionCommand c; c.type = CompositionCommand::Type::SetSolidColor; c.layer = l->id;
+            for (int i = 0; i < 4; ++i) c.solid_color[i] = col[i];
+            queue.push(c);
+        }
+    } else if (l->is_comp) {
+        // 嵌套合成：目标合成下拉（过滤当前场景自身与成环场景）
+        std::string label = tr("prop.comp_none");
+        Scene* target = collection.find_scene(l->nested_scene_id);
+        if (target) label = target->name;
+        if (ImGui::BeginCombo(tr("prop.comp_target"), label.c_str())) {
+            if (ImGui::Selectable(tr("prop.comp_none"), l->nested_scene_id == 0)) {
+                if (l->nested_scene_id != 0) {
+                    CompositionCommand c; c.type = CompositionCommand::Type::SetCompTarget; c.layer = l->id;
+                    c.nested_scene = 0;
+                    queue.push(c);
+                }
+            }
+            for (auto& s : collection.scenes) {
+                if (s.id == scene.id) continue;
+                if (collection.would_create_scene_cycle(scene.id, s.id)) continue;
+                if (ImGui::Selectable(s.name.c_str(), l->nested_scene_id == s.id)) {
+                    if (l->nested_scene_id != s.id) {
+                        CompositionCommand c; c.type = CompositionCommand::Type::SetCompTarget; c.layer = l->id;
+                        c.nested_scene = s.id;
+                        queue.push(c);
+                    }
+                }
+            }
+            ImGui::EndCombo();
+        }
+    } else if (l->is_text) {
+        build_text_panel(l.get(), queue);
+    } else if (l->is_media) {
+        build_media_panel(l.get(), queue);
+    } else if (l->is_browser) {
+        build_browser_panel(l.get(), queue);
     } else {
         int src_idx = -1;
         for (int s = 0; s < (int)sources.size(); ++s) if (sources[s] == l->source) { src_idx = s; break; }
@@ -828,7 +1240,7 @@ static void build_properties_panel(UIState& st, Scene& scene, CompositionCommand
     }
 
     // 音频面板（设备/音量/静音/电平/空间参数）
-    if (l->is_audio) build_audio_panel(st, l.get(), scene, queue, mixer, settings);
+    if (l->is_audio) build_audio_panel(st, l.get(), scene, queue, mixer, canvas_w, canvas_h);
 
     bool is3d = l->is_3d;
     if (ImGui::Checkbox(tr("prop.is_3d"), &is3d)) {
@@ -881,7 +1293,8 @@ static void build_properties_panel(UIState& st, Scene& scene, CompositionCommand
             c.pos = pos; c.rot3 = rot; c.scl = scl; c.anchor3 = anc;
             queue.push(c);
         }
-    } else {
+    } else if (!l->is_audio) {
+        // 2D 音频图层不显示无意义的 2D 变换控件
         float x = l->x, y = l->y, w = l->w, h = l->h, rot = l->rot_deg;
         bool anchor = l->anchor_to_world;
         bool changed = false;
@@ -913,13 +1326,30 @@ static void build_properties_panel(UIState& st, Scene& scene, CompositionCommand
 }
 
 // ---- Controls ----
-static void build_controls_panel(Recorder& recorder, AppSettings& settings, UIState& st, ID3D11Texture2D* scene_tex) {
+static void build_controls_panel(Recorder& recorder, AppSettings& settings, UIState& st, ID3D11Texture2D* scene_tex,
+                                 const Scene* scene, int canvas_w, int canvas_h) {
     ImGui::Begin(tr("panel.controls"), nullptr, kFixedFlags);
 
     if (!recorder.recording()) {
         if (ImGui::Button(tr("rec.start"), ImVec2(-1.0f, 0.0f))) {
-            std::wstring path = make_recording_path(settings);
-            recorder.start(path.c_str(), settings);
+            AppSettings eff = settings;
+            if (settings.follow_scene_resolution && scene) {
+                eff.canvas_width = scene->width;
+                eff.canvas_height = scene->height;
+                eff.fps = scene->fps;
+            }
+            std::wstring path = make_recording_path(eff);
+            if (!recorder.start(path.c_str(), eff)) {
+                // 状态栏提示 + 前台模态框明确展示 last_error()
+                const std::string& err = recorder.last_error();
+                if (err == "ffmpeg.exe not found")
+                    snprintf(st.status_msg, sizeof(st.status_msg), "%s", tr("rec.err_no_ffmpeg"));
+                else
+                    snprintf(st.status_msg, sizeof(st.status_msg), "%s", tr("rec.err_start"));
+                st.status_msg_until = ImGui::GetTime() + 4.0;
+                st.rec_error_msg = err;
+                st.show_rec_error = true;
+            }
         }
     } else {
         if (recorder.paused()) {
@@ -970,7 +1400,7 @@ static void build_controls_panel(Recorder& recorder, AppSettings& settings, UISt
         swprintf(ts, 64, L"%04d-%02d-%02d_%02d-%02d-%02d",
                  tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
         std::wstring path = dir + L"\\screenshot_" + ts + L".png";
-        if (save_screenshot_png(g_ctx, scene_tex, (UINT)settings.canvas_width, (UINT)settings.canvas_height, path.c_str())) {
+        if (save_screenshot_png(g_ctx, scene_tex, (UINT)canvas_w, (UINT)canvas_h, path.c_str())) {
             snprintf(st.status_msg, sizeof(st.status_msg), "%s", tr("rec.screenshot_saved"));
             st.status_msg_until = ImGui::GetTime() + 3.0;
             std::printf("[ui] screenshot saved: %ls\n", path.c_str());
@@ -1045,6 +1475,10 @@ static void build_menu_bar(UIState& st, SceneCollection& collection, Composition
                 CompositionCommand c; c.type = CompositionCommand::Type::DuplicateLayer; c.layer = st.selected;
                 queue.push(c);
             }
+            if (ImGui::MenuItem(tr("menu.fit_canvas"), "Ctrl+F", false, !st.camera_selected && st.selected != 0)) {
+                CompositionCommand c; c.type = CompositionCommand::Type::FitToCanvas; c.layer = st.selected;
+                queue.push(c);
+            }
             if (ImGui::MenuItem(tr("menu.reset_camera"))) {
                 CompositionCommand c; c.type = CompositionCommand::Type::SetCamera;
                 c.cam_pos = DirectX::XMFLOAT3{0, 0, -5}; c.cam_tgt = DirectX::XMFLOAT3{0, 0, 0}; c.fov = 60;
@@ -1054,7 +1488,7 @@ static void build_menu_bar(UIState& st, SceneCollection& collection, Composition
         }
         if (ImGui::BeginMenu(tr("menu.scene"))) {
             if (ImGui::MenuItem(tr("menu.new_scene"))) {
-                open_add_scene(st, collection);
+                open_comp_modal(st, collection, -1);
             }
             if (ImGui::MenuItem(tr("menu.delete_scene"), nullptr, false, collection.scenes.size() > 1)) {
                 CompositionCommand c; c.type = CompositionCommand::Type::DeleteScene; c.index = collection.active_index;
@@ -1064,6 +1498,9 @@ static void build_menu_bar(UIState& st, SceneCollection& collection, Composition
         }
         if (ImGui::BeginMenu(tr("menu.view"))) {
             ImGui::MenuItem(tr("menu.status_bar"), nullptr, &st.show_status_bar);
+            if (ImGui::MenuItem(tr("menu.snap_2d"), nullptr, &settings.snap_2d)) {
+                save_settings(settings, settings_path().c_str());
+            }
             ImGui::EndMenu();
         }
         ImGui::EndMainMenuBar();
@@ -1075,7 +1512,7 @@ static void apply_settings(const AppSettings& s) {
     SetWindowDisplayAffinity(g_hwnd, s.hide_from_capture ? WDA_EXCLUDEFROMCAPTURE : WDA_NONE);
 }
 
-static void build_settings_modal(UIState& st, AppSettings& settings, Recorder& recorder) {
+static void build_settings_modal(UIState& st, AppSettings& settings, Recorder& recorder, const Scene* scene) {
     if (!st.show_settings) return;
     ImGui::OpenPopup(tr("settings.title"));
     bool open = true;
@@ -1105,6 +1542,9 @@ static void build_settings_modal(UIState& st, AppSettings& settings, Recorder& r
             if (recording) {
                 ImGui::TextColored(ImVec4(1, 0.3f, 0.3f, 1), "%s", tr("settings.recording_locked"));
             } else {
+                ImGui::Checkbox(tr("settings.follow_scene"), &settings.follow_scene_resolution);
+                bool follow = settings.follow_scene_resolution;
+                if (follow) ImGui::BeginDisabled();
                 const char* presets[] = {"1280x720", "1920x1080", "2560x1440"};
                 int pidx = 0;
                 if (settings.canvas_width == 1920 && settings.canvas_height == 1080) pidx = 1;
@@ -1117,6 +1557,10 @@ static void build_settings_modal(UIState& st, AppSettings& settings, Recorder& r
                 const char* fpsv[] = {"30", "60"};
                 int fidx = (settings.fps == 30) ? 0 : 1;
                 if (ImGui::Combo(tr("settings.fps"), &fidx, fpsv, 2)) settings.fps = (fidx == 0) ? 30 : 60;
+                if (follow) ImGui::EndDisabled();
+                if (follow && scene)
+                    ImGui::TextDisabled("%s: %dx%d @ %d fps", tr("settings.current_scene"),
+                                        scene->width, scene->height, scene->fps);
             }
         } else if (st.settings_page == 2) {
             if (recording) {
@@ -1179,7 +1623,8 @@ static void build_settings_modal(UIState& st, AppSettings& settings, Recorder& r
 }
 
 // ---- 状态栏 ----
-static void build_status_bar(const SceneCollection& collection, const AppSettings& settings, const Recorder& recorder, UIState& st) {
+static void build_status_bar(const SceneCollection& collection, const Recorder& recorder, UIState& st,
+                             int canvas_w, int canvas_h, int canvas_fps) {
     ImGui::Begin("##status", nullptr, kFixedFlags | ImGuiWindowFlags_NoTitleBar);
     if (st.status_msg[0] != '\0' && ImGui::GetTime() < st.status_msg_until) {
         ImGui::TextColored(ImVec4(0.4f, 1.0f, 0.5f, 1.0f), "%s", st.status_msg);
@@ -1187,8 +1632,8 @@ static void build_status_bar(const SceneCollection& collection, const AppSetting
         const char* scn = collection.active() ? collection.active()->name.c_str() : "?";
         const char* rstate = recorder.paused() ? tr("status.paused")
                           : (recorder.recording() ? tr("status.rec") : tr("status.idle"));
-        ImGui::Text(tr("status.fmt"), scn, settings.canvas_width, settings.canvas_height,
-                    settings.fps, rstate);
+        ImGui::Text(tr("status.fmt"), scn, canvas_w, canvas_h,
+                    canvas_fps, rstate);
     }
     ImGui::End();
 }
@@ -1197,7 +1642,7 @@ static void build_status_bar(const SceneCollection& collection, const AppSetting
 static void handle_shortcuts(UIState& st, SceneCollection& collection, CompositionCommandQueue& queue,
                              const std::vector<std::shared_ptr<Z2ZSource>>& source_list, History& history) {
     ImGuiIO& io = ImGui::GetIO();
-    if (io.WantTextInput || st.show_settings || st.show_window_picker || st.show_add_scene) return;
+    if (io.WantTextInput || st.show_settings || st.show_window_picker || st.show_comp_modal || st.show_rename_scene) return;
 
     if (ImGui::IsKeyPressed(ImGuiKey_Delete, false) && st.selected != 0 && !st.camera_selected) {
         CompositionCommand c; c.type = CompositionCommand::Type::RemoveLayer; c.layer = st.selected;
@@ -1205,6 +1650,10 @@ static void handle_shortcuts(UIState& st, SceneCollection& collection, Compositi
     }
     if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_D, false) && st.selected != 0 && !st.camera_selected) {
         CompositionCommand c; c.type = CompositionCommand::Type::DuplicateLayer; c.layer = st.selected;
+        queue.push(c);
+    }
+    if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_F, false) && st.selected != 0 && !st.camera_selected) {
+        CompositionCommand c; c.type = CompositionCommand::Type::FitToCanvas; c.layer = st.selected;
         queue.push(c);
     }
     if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_S, false)) {
@@ -1230,14 +1679,14 @@ static void handle_shortcuts(UIState& st, SceneCollection& collection, Compositi
     if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Z, false)) {
         std::string snap;
         if (history.undo(serialize_collection(collection), snap)) {
-            deserialize_collection(snap, collection, source_list);
+            deserialize_collection(snap, collection, source_list, g_dev);
             st.selected = 0; st.camera_selected = false;
         }
     }
     if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Y, false)) {
         std::string snap;
         if (history.redo(serialize_collection(collection), snap)) {
-            deserialize_collection(snap, collection, source_list);
+            deserialize_collection(snap, collection, source_list, g_dev);
             st.selected = 0; st.camera_selected = false;
         }
     }
@@ -1268,44 +1717,145 @@ static bool splitter(const char* id, const ImVec2& pos, const ImVec2& size,
 }
 
 // ---- 「添加场景」模态弹窗 ----
-static void open_add_scene(UIState& st, const SceneCollection& collection) {
-    int n = (int)collection.scenes.size() + 1;
-    snprintf(st.add_scene_name, sizeof(st.add_scene_name), "%s %d", tr("scene.default_name"), n);
-    st.add_scene_focus = true;
-    st.show_add_scene = true;
+static void open_comp_modal(UIState& st, const SceneCollection& collection, int edit_scene) {
+    st.comp_edit_scene = edit_scene;
+    st.comp_focus = true;
+    int mw = GetSystemMetrics(SM_CXSCREEN), mh = GetSystemMetrics(SM_CYSCREEN);
+    if (edit_scene < 0) {
+        int n = (int)collection.scenes.size() + 1;
+        snprintf(st.comp_name, sizeof(st.comp_name), "%s %d", tr("scene.default_name"), n);
+        st.comp_width = (mw > 0) ? mw : 1920;
+        st.comp_height = (mh > 0) ? mh : 1080;
+        st.comp_fps = 60;
+        st.comp_preset = 0;
+        st.comp_bg[0] = 0.10f; st.comp_bg[1] = 0.10f; st.comp_bg[2] = 0.12f; st.comp_bg[3] = 1.0f;
+    } else if (edit_scene < (int)collection.scenes.size()) {
+        const Scene& s = collection.scenes[edit_scene];
+        snprintf(st.comp_name, sizeof(st.comp_name), "%s", s.name.c_str());
+        st.comp_width = s.width; st.comp_height = s.height; st.comp_fps = s.fps;
+        for (int i = 0; i < 4; ++i) st.comp_bg[i] = s.bg_color[i];
+        st.comp_preset = 5;
+    }
+    st.show_comp_modal = true;
 }
 
-static void build_add_scene_modal(UIState& st, CompositionCommandQueue& queue) {
-    if (!st.show_add_scene) return;
-    ImGui::OpenPopup(tr("scene.add_title"));
+static void build_comp_modal(UIState& st, SceneCollection& collection, CompositionCommandQueue& queue,
+                             const Recorder& recorder) {
+    if (!st.show_comp_modal) return;
+    const char* title = (st.comp_edit_scene < 0) ? tr("scene.new_comp") : tr("scene.comp_settings");
+    ImGui::OpenPopup(title);
     bool open = true;
-    if (ImGui::BeginPopupModal(tr("scene.add_title"), &open, ImGuiWindowFlags_AlwaysAutoResize)) {
-        ImGui::Text("%s", tr("scene.add_prompt"));
-        ImGui::SetNextItemWidth(260.0f);
-        if (st.add_scene_focus) {
-            ImGui::SetKeyboardFocusHere(-1);   // 自动聚焦并全选
-            st.add_scene_focus = false;
+    if (ImGui::BeginPopupModal(title, &open, ImGuiWindowFlags_AlwaysAutoResize)) {
+        bool recording = recorder.recording();
+        ImGui::SetNextItemWidth(240.0f);
+        if (st.comp_focus) { ImGui::SetKeyboardFocusHere(-1); st.comp_focus = false; }
+        ImGui::InputText(tr("scene.name"), st.comp_name, sizeof(st.comp_name));
+
+        if (recording)
+            ImGui::TextColored(ImVec4(1.0f, 0.3f, 0.3f, 1.0f), "%s", tr("comp.locked_recording"));
+
+        if (recording) ImGui::BeginDisabled();
+        const char* presets[] = {tr("comp.preset_monitor"), "1920x1080", "2560x1440", "1280x720", "1080x1920", tr("comp.preset_custom")};
+        if (ImGui::Combo(tr("comp.preset"), &st.comp_preset, presets, 6)) {
+            int mw = GetSystemMetrics(SM_CXSCREEN), mh = GetSystemMetrics(SM_CYSCREEN);
+            switch (st.comp_preset) {
+                case 0: st.comp_width = (mw > 0) ? mw : 1920; st.comp_height = (mh > 0) ? mh : 1080; break;
+                case 1: st.comp_width = 1920; st.comp_height = 1080; break;
+                case 2: st.comp_width = 2560; st.comp_height = 1440; break;
+                case 3: st.comp_width = 1280; st.comp_height = 720; break;
+                case 4: st.comp_width = 1080; st.comp_height = 1920; break;
+                default: break;
+            }
         }
-        bool enter = ImGui::InputText("##add_scene_name", st.add_scene_name, sizeof(st.add_scene_name),
-                                      ImGuiInputTextFlags_EnterReturnsTrue);
-        bool name_empty = (st.add_scene_name[0] == '\0');
+        if (st.comp_preset == 5) {
+            ImGui::InputInt(tr("comp.width"), &st.comp_width);
+            ImGui::InputInt(tr("comp.height"), &st.comp_height);
+        } else {
+            ImGui::TextDisabled("%s: %d x %d", tr("comp.resolution"), st.comp_width, st.comp_height);
+        }
+
+        const char* fpsv[] = {"30", "60", tr("comp.preset_custom")};
+        int fidx = (st.comp_fps == 30) ? 0 : (st.comp_fps == 60 ? 1 : 2);
+        if (ImGui::Combo(tr("comp.fps"), &fidx, fpsv, 3)) {
+            if (fidx == 0) st.comp_fps = 30; else if (fidx == 1) st.comp_fps = 60;
+        }
+        if (fidx == 2) ImGui::InputInt("##comp_fps_custom", &st.comp_fps);
+        if (recording) ImGui::EndDisabled();
+
+        ImGui::ColorEdit3(tr("comp.bg"), st.comp_bg);
+
+        bool name_empty = (st.comp_name[0] == '\0');
         bool confirm = false;
         if (name_empty) ImGui::BeginDisabled();
         if (ImGui::Button(tr("scene.add_ok"))) confirm = true;
         if (name_empty) ImGui::EndDisabled();
         ImGui::SameLine();
-        if (ImGui::Button(tr("scene.add_cancel"))) st.show_add_scene = false;
-        if (ImGui::IsKeyPressed(ImGuiKey_Escape)) st.show_add_scene = false;
-        if (enter && !name_empty) confirm = true;
+        if (ImGui::Button(tr("scene.add_cancel"))) st.show_comp_modal = false;
+        if (ImGui::IsKeyPressed(ImGuiKey_Escape)) st.show_comp_modal = false;
         if (confirm && !name_empty) {
-            CompositionCommand c; c.type = CompositionCommand::Type::NewScene; c.name = st.add_scene_name;
+            CompositionCommand c;
+            if (st.comp_edit_scene < 0) {
+                c.type = CompositionCommand::Type::NewScene;
+                c.name = st.comp_name;
+            } else {
+                c.type = CompositionCommand::Type::SetComp;
+                c.index = st.comp_edit_scene;
+                if (collection.scenes[st.comp_edit_scene].name != st.comp_name) {
+                    CompositionCommand rn; rn.type = CompositionCommand::Type::RenameScene;
+                    rn.index = st.comp_edit_scene; rn.name = st.comp_name;
+                    queue.push(rn);
+                }
+            }
+            c.comp_width = st.comp_width; c.comp_height = st.comp_height; c.comp_fps = st.comp_fps;
+            for (int i = 0; i < 4; ++i) c.comp_bg[i] = st.comp_bg[i];
             queue.push(c);
-            st.show_add_scene = false;
+            st.show_comp_modal = false;
             st.selected = 0; st.camera_selected = false;
         }
         ImGui::EndPopup();
     }
-    if (!open) st.show_add_scene = false;
+    if (!open) st.show_comp_modal = false;
+}
+
+static void build_rename_scene_modal(UIState& st, CompositionCommandQueue& queue) {
+    if (!st.show_rename_scene) return;
+    ImGui::OpenPopup(tr("scene.rename_title"));
+    bool open = true;
+    if (ImGui::BeginPopupModal(tr("scene.rename_title"), &open, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::SetNextItemWidth(240.0f);
+        if (st.rename_scene_focus) { ImGui::SetKeyboardFocusHere(-1); st.rename_scene_focus = false; }
+        bool enter = ImGui::InputText("##rename", st.rename_scene_name, sizeof(st.rename_scene_name), ImGuiInputTextFlags_EnterReturnsTrue);
+        bool name_empty = (st.rename_scene_name[0] == '\0');
+        bool confirm = false;
+        if (name_empty) ImGui::BeginDisabled();
+        if (ImGui::Button(tr("scene.add_ok"))) confirm = true;
+        if (name_empty) ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (ImGui::Button(tr("scene.add_cancel"))) st.show_rename_scene = false;
+        if (enter && !name_empty) confirm = true;
+        if (confirm && !name_empty) {
+            CompositionCommand c; c.type = CompositionCommand::Type::RenameScene;
+            c.index = st.rename_scene_index; c.name = st.rename_scene_name;
+            queue.push(c);
+            st.show_rename_scene = false;
+        }
+        ImGui::EndPopup();
+    }
+    if (!open) st.show_rename_scene = false;
+}
+
+// ---- 录制失败模态提示 ----
+static void build_rec_error_modal(UIState& st) {
+    if (!st.show_rec_error) return;
+    ImGui::OpenPopup(tr("rec.error_title"));
+    bool open = true;
+    if (ImGui::BeginPopupModal(tr("rec.error_title"), &open, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::TextWrapped("%s", st.rec_error_msg.c_str());
+        ImGui::Separator();
+        if (ImGui::Button(tr("rec.error_ok"), ImVec2(120.0f, 0.0f))) st.show_rec_error = false;
+        ImGui::EndPopup();
+    }
+    if (!open) st.show_rec_error = false;
 }
 
 // ---- 更新提示弹窗 ----
@@ -1355,10 +1905,12 @@ void ui_build(UIState& st, SceneCollection& collection, CompositionCommandQueue&
               Recorder& recorder,
               ID3D11ShaderResourceView* scene_srv,
               ID3D11Texture2D* scene_tex,
+              int canvas_w, int canvas_h, int canvas_fps,
               AppSettings& settings,
               History& history,
               AudioMixer& mixer,
               const std::shared_ptr<UpdateInfo>& update_info) {
+    st.ui_gesture_active = false;
     build_menu_bar(st, collection, queue, registry, source_list, textures, settings);
     handle_shortcuts(st, collection, queue, source_list, history);
 
@@ -1376,7 +1928,7 @@ void ui_build(UIState& st, SceneCollection& collection, CompositionCommandQueue&
     float props_w = settings.ui_props_w;
     float bottom_h = settings.ui_bottom_h;
     float scenes_w = settings.ui_scenes_w;
-    float layers_w = settings.ui_layers_w;
+    float controls_w = settings.ui_controls_w;
 
     // 夹取到合理范围（防拖没）
     if (props_w < 200.0f) props_w = 200.0f;
@@ -1385,22 +1937,26 @@ void ui_build(UIState& st, SceneCollection& collection, CompositionCommandQueue&
     float bottom_max = ch - menu_h - status_h - 150.0f;
     if (bottom_h > bottom_max) bottom_h = bottom_max;
     if (scenes_w < 100.0f) scenes_w = 100.0f;
-    float scenes_max = cw - 200.0f;
+    float scenes_max = cw - 420.0f;                 // 留出图层面板(≥220) + 控制栏(≥200)
+    if (scenes_max < 100.0f) scenes_max = 100.0f;
     if (scenes_w > scenes_max) scenes_w = scenes_max;
-    if (layers_w < 100.0f) layers_w = 100.0f;
-    float layers_max = cw - scenes_w - 100.0f;
-    if (layers_w > layers_max) layers_w = layers_max;
+    if (controls_w < 200.0f) controls_w = 200.0f;
+    float controls_max = cw - scenes_w - 220.0f;    // 保证图层面板 ≥ 220
+    if (controls_max < 200.0f) controls_max = 200.0f;
+    if (controls_w > controls_max) controls_w = controls_max;
+    float layers_w = cw - scenes_w - controls_w;    // 弹性中间图层面板
+    if (layers_w < 220.0f) layers_w = 220.0f;
 
     const float main_h = ch - menu_h - bottom_h - status_h;
     const float bottom_y = ch - bottom_h - status_h;
 
     ImGui::SetNextWindowPos(ImVec2(0, menu_h), ImGuiCond_Always);
     ImGui::SetNextWindowSize(ImVec2(cw - props_w, main_h), ImGuiCond_Always);
-    build_preview_panel(st, *scene, queue, scene_srv, settings.canvas_width, settings.canvas_height);
+    build_preview_panel(st, *scene, queue, scene_srv, canvas_w, canvas_h, settings);
 
     ImGui::SetNextWindowPos(ImVec2(cw - props_w, menu_h), ImGuiCond_Always);
     ImGui::SetNextWindowSize(ImVec2(props_w, main_h), ImGuiCond_Always);
-    build_properties_panel(st, *scene, queue, source_list, mixer, settings);
+    build_properties_panel(st, *scene, collection, queue, source_list, mixer, canvas_w, canvas_h);
 
     ImGui::SetNextWindowPos(ImVec2(0, bottom_y), ImGuiCond_Always);
     ImGui::SetNextWindowSize(ImVec2(scenes_w, bottom_h), ImGuiCond_Always);
@@ -1408,16 +1964,16 @@ void ui_build(UIState& st, SceneCollection& collection, CompositionCommandQueue&
 
     ImGui::SetNextWindowPos(ImVec2(scenes_w, bottom_y), ImGuiCond_Always);
     ImGui::SetNextWindowSize(ImVec2(layers_w, bottom_h), ImGuiCond_Always);
-    build_layers_panel(st, *scene, queue, source_list, registry, textures);
+    build_layers_panel(st, *scene, collection, queue, source_list, registry, textures);
 
     ImGui::SetNextWindowPos(ImVec2(scenes_w + layers_w, bottom_y), ImGuiCond_Always);
     ImGui::SetNextWindowSize(ImVec2(cw - scenes_w - layers_w, bottom_h), ImGuiCond_Always);
-    build_controls_panel(recorder, settings, st, scene_tex);
+    build_controls_panel(recorder, settings, st, scene_tex, scene, canvas_w, canvas_h);
 
     if (st.show_status_bar) {
         ImGui::SetNextWindowPos(ImVec2(0, ch - status_h), ImGuiCond_Always);
         ImGui::SetNextWindowSize(ImVec2(cw, status_h), ImGuiCond_Always);
-        build_status_bar(collection, settings, recorder, st);
+        build_status_bar(collection, recorder, st, canvas_w, canvas_h, canvas_fps);
     }
 
     // 4 条分割条（最后绘制，置于顶层）；拖拽结束后持久化到 config.json
@@ -1426,7 +1982,7 @@ void ui_build(UIState& st, SceneCollection& collection, CompositionCommandQueue&
     any_active |= splitter("##sp_h", ImVec2(0, bottom_y - 3.0f), ImVec2(cw, 6.0f), ImGuiMouseCursor_ResizeNS, &settings.ui_bottom_h, 120.0f, bottom_max);
     any_active |= splitter("##sp_v", ImVec2(cw - props_w - 3.0f, menu_h), ImVec2(6.0f, main_h), ImGuiMouseCursor_ResizeEW, &settings.ui_props_w, 200.0f, cw - 300.0f);
     any_active |= splitter("##sp_b1", ImVec2(scenes_w - 3.0f, bottom_y), ImVec2(6.0f, bottom_h), ImGuiMouseCursor_ResizeEW, &settings.ui_scenes_w, 100.0f, scenes_max);
-    any_active |= splitter("##sp_b2", ImVec2(scenes_w + layers_w - 3.0f, bottom_y), ImVec2(6.0f, bottom_h), ImGuiMouseCursor_ResizeEW, &settings.ui_layers_w, 100.0f, layers_max);
+    any_active |= splitter("##sp_b2", ImVec2(scenes_w + layers_w - 3.0f, bottom_y), ImVec2(6.0f, bottom_h), ImGuiMouseCursor_ResizeEW, &settings.ui_controls_w, 200.0f, controls_max);
     if (s_layout_active && !any_active) {
         save_settings(settings, settings_path().c_str());
     }
@@ -1453,9 +2009,14 @@ void ui_build(UIState& st, SceneCollection& collection, CompositionCommandQueue&
         ImGui::End();
     }
 
-    build_settings_modal(st, settings, recorder);
-    build_add_scene_modal(st, queue);
+    build_settings_modal(st, settings, recorder, scene);
+    build_comp_modal(st, collection, queue, recorder);
+    build_rename_scene_modal(st, queue);
     build_update_modal(st, settings, update_info);
+    build_rec_error_modal(st);
+
+    // 显式手势状态：任一 ImGui 控件激活、视口左键拖拽、或右键拖摄像机
+    st.ui_gesture_active = ImGui::IsAnyItemActive() || g_drag_layer != 0 || g_cam_drag;
 }
 
 } // namespace z2z

@@ -13,6 +13,7 @@
 #include <vector>
 #include <memory>
 #include <unordered_map>
+#include <unordered_set>
 #include <string>
 #include <cmath>
 
@@ -22,6 +23,10 @@ using namespace DirectX;
 
 using LayerId  = uint32_t;
 using SourceId = uint32_t;
+using SceneId  = uint32_t;
+
+// 嵌套合成递归深度硬上限（渲染与混音共用）
+inline constexpr int kMaxNestDepth = 8;
 
 // 音频采集类型：桌面回环（Loopback）或麦克风
 enum class AudioCaptureKind { DesktopLoopback, Microphone };
@@ -40,6 +45,61 @@ struct Z2ZSource {
 // 静态源（程序化纹理 / 导入图片）
 struct StaticSource final : Z2ZSource {
     ID3D11ShaderResourceView* texture = nullptr;
+    HRESULT begin_read(ID3D11ShaderResourceView*& srv) override {
+        if (!texture) return E_FAIL;
+        srv = texture;
+        return S_OK;
+    }
+    void end_read() override {}
+};
+
+// 纯色源：内部持有一张 1×1 D3D11_USAGE_DEFAULT 纹理，颜色变更时惰性 UpdateSubresource 更新像素。
+// 零 Shader 改动，天然支持 RGBA 透明通道（预乘 Alpha 与全局 BlendState 一致）。
+struct SolidColorSource final : Z2ZSource {
+    ID3D11Texture2D* tex = nullptr;
+    ID3D11ShaderResourceView* texture = nullptr;
+    float color[4] = {-1.0f, -1.0f, -1.0f, -1.0f};   // 哨兵值，强制首帧更新
+
+    ~SolidColorSource() override { release(); }
+
+    void release() {
+        if (texture) { texture->Release(); texture = nullptr; }
+        if (tex) { tex->Release(); tex = nullptr; }
+    }
+
+    // 惰性创建 1×1 纹理并按需更新像素（颜色以 Layer::solid_color 为准，此处仅作缓存）
+    void ensure_updated(ID3D11DeviceContext* ctx, const float rgba[4]) {
+        if (!ctx) return;
+        if (!tex) {
+            ID3D11Device* dev = nullptr;
+            ctx->GetDevice(&dev);
+            if (dev) {
+                D3D11_TEXTURE2D_DESC td{};
+                td.Width = 1; td.Height = 1; td.MipLevels = 1; td.ArraySize = 1;
+                td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                td.SampleDesc.Count = 1;
+                td.Usage = D3D11_USAGE_DEFAULT;
+                td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                if (SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &tex)))
+                    dev->CreateShaderResourceView(tex, nullptr, &texture);
+                dev->Release();
+            }
+        }
+        if (!tex) return;
+        if (color[0] == rgba[0] && color[1] == rgba[1] && color[2] == rgba[2] && color[3] == rgba[3])
+            return;
+
+        auto clamp01 = [](float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); };
+        float a = clamp01(rgba[3]);
+        uint32_t r = (uint32_t)(clamp01(rgba[0]) * a * 255.0f + 0.5f);
+        uint32_t g = (uint32_t)(clamp01(rgba[1]) * a * 255.0f + 0.5f);
+        uint32_t b = (uint32_t)(clamp01(rgba[2]) * a * 255.0f + 0.5f);
+        uint32_t alpha = (uint32_t)(a * 255.0f + 0.5f);
+        uint32_t px = (alpha << 24) | (b << 16) | (g << 8) | r;   // 0xAABBGGRR（预乘）
+        ctx->UpdateSubresource(tex, 0, nullptr, &px, 4, 0);
+        color[0] = rgba[0]; color[1] = rgba[1]; color[2] = rgba[2]; color[3] = rgba[3];
+    }
+
     HRESULT begin_read(ID3D11ShaderResourceView*& srv) override {
         if (!texture) return E_FAIL;
         srv = texture;
@@ -91,6 +151,56 @@ inline ScreenToWorldZ0 reference_z0(float screen_w, float screen_h) {
     return m;
 }
 
+// 文本图层属性（is_text 时 source 指向 TextSource；纯数据，随 .z2z/History 序列化）
+struct TextProps {
+    std::string text = "Hello Z2z";
+    std::string font_name = "Microsoft YaHei";
+    int font_size = 48;             // 12–256
+    bool bold = false;
+    bool italic = false;
+    float color[4] = {1, 1, 1, 1};  // 文字颜色 + 不透明度
+    bool antialias = true;
+    int align = 0;                  // 0=左 1=中 2=右
+    bool outline = false;
+    int outline_size = 2;           // 1–20 px
+    float outline_color[4] = {0, 0, 0, 1};
+    float bg_color[4] = {0, 0, 0, 0};  // 背景色 + 不透明度（默认透明）
+    bool read_from_file = false;
+    std::string file_path;          // UTF-8
+    bool custom_extents = false;    // 自定义文本区（默认关闭：画布随文字自动撑开）
+    int extents_w = 600;
+    int extents_h = 200;
+    bool word_wrap = true;          // 自定义文本区内自动换行
+};
+
+// 媒体源属性（is_media 时 source 指向 MediaSource；随 .z2z/History 序列化）
+struct MediaProps {
+    std::string file_path;          // UTF-8（绝对或相对路径）
+    bool loop = true;
+    bool restart_on_activate = true; // 源变为活动状态时从头播放
+    bool hardware_decode = false;    // 硬件解码（默认关，规避未绑定 DXGI DeviceManager 的显存回读卡顿）
+    float speed = 1.0f;             // 0.25–2.0
+    float volume = 1.0f;            // 0–2.0
+    bool muted = false;
+    bool clear_on_end = true;       // 未循环播完清空/隐藏画面
+    bool close_when_inactive = true; // 非活跃时关闭文件省内存（否则仅暂停）
+};
+
+// 浏览器源属性（is_browser 时 source 指向 BrowserSource；随 .z2z/History 序列化）
+struct BrowserProps {
+    bool local_file = false;
+    std::string url = "https://obsproject.com/browser-source";
+    int width = 800, height = 600;
+    bool control_audio = false;
+    float volume = 1.0f;
+    bool muted = false;
+    bool use_custom_fps = false;
+    int fps = 30;
+    std::string custom_css = "body { background-color: rgba(0, 0, 0, 0); margin: 0px auto; overflow: hidden; }";
+    bool shutdown_when_inactive = false;
+    bool refresh_on_activate = false;
+};
+
 class Scene;  // 前置声明（供 Layer 的带父级矩阵方法使用）
 
 // 统一图层：同时保存 2D 与 3D 变换。
@@ -103,6 +213,26 @@ struct Layer {
     bool init_3d = false;           // 是否已从 2D 初始化过 3D 变换
     bool is_null = false;           // 空对象：不绑定源、不绘制，仅提供变换矩阵
     LayerId parent_id = 0;          // 父级图层 id（0 = 无父级）
+
+    // 纯色图层字段（is_solid 时 source 指向 SolidColorSource）
+    bool is_solid = false;
+    float solid_color[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+
+    // 文本图层字段（is_text 时 source 指向 TextSource）
+    bool is_text = false;
+    TextProps text_props;
+
+    // 媒体源图层字段（is_media 时 source 指向 MediaSource）
+    bool is_media = false;
+    MediaProps media_props;
+
+    // 浏览器源图层字段（is_browser 时 source 指向 BrowserSource）
+    bool is_browser = false;
+    BrowserProps browser_props;
+
+    // 嵌套合成图层字段（is_comp 时 source 为空，渲染时读 nested_scene_id 的离屏纹理）
+    bool is_comp = false;
+    SceneId nested_scene_id = 0;
 
     // 音频图层字段
     bool is_audio = false;          // 音频图层（不参与画面绘制）
@@ -225,9 +355,16 @@ struct Segment {
 
 class Scene {
 public:
+    SceneId id = 0;                 // 持久化场景 ID（禁止仅靠 vector 下标关联嵌套合成）
     std::string name = "Scene";
     SceneCamera camera;
     bool has_3d = false;
+
+    // AE 式合成设置（旧工程缺省时回退默认值）
+    int width = 1920;
+    int height = 1080;
+    int fps = 60;
+    float bg_color[4] = {0.10f, 0.10f, 0.12f, 1.0f};
 
     LayerId add_layer(std::shared_ptr<Layer> l) {
         l->id = next_layer_id_++;
@@ -434,31 +571,77 @@ public:
         return (active_index >= 0 && active_index < (int)scenes.size()) ? &scenes[active_index] : nullptr;
     }
 
+    Scene* find_scene(SceneId id) {
+        for (auto& s : scenes) if (s.id == id) return &s;
+        return nullptr;
+    }
+    const Scene* find_scene(SceneId id) const {
+        for (auto& s : scenes) if (s.id == id) return &s;
+        return nullptr;
+    }
+
+    SceneId allocate_id() { return next_scene_id_++; }
+    void reset_id_counter() { next_scene_id_ = 1; }
+
     // 新建场景，返回其下标并设为激活
     int add_scene(const std::string& name) {
         Scene s;
         s.name = name;
+        s.id = allocate_id();
         scenes.push_back(std::move(s));
         active_index = (int)scenes.size() - 1;
         return active_index;
     }
 
-    // 删除场景（至少保留 1 个）
+    // 删除场景（至少保留 1 个）；同时清理所有其他场景中指向该 SceneId 的嵌套合成引用，防止悬空
     void remove_scene(int index) {
         if ((int)scenes.size() <= 1) return;
         if (index < 0 || index >= (int)scenes.size()) return;
+        SceneId removed_id = scenes[index].id;
         scenes.erase(scenes.begin() + index);
         if (active_index >= (int)scenes.size()) active_index = (int)scenes.size() - 1;
         else if (active_index > index) active_index--;
+
+        for (auto& s : scenes) {
+            ScreenToWorldZ0 z0 = reference_z0((float)s.width, (float)s.height);
+            std::vector<LayerId> to_remove;
+            for (auto& l : s.layers())
+                if (l->is_comp && l->nested_scene_id == removed_id) to_remove.push_back(l->id);
+            for (LayerId id : to_remove) s.remove_layer(id, z0);
+        }
     }
 
     void clear_to_single() {
         scenes.clear();
+        next_scene_id_ = 1;
         Scene s;
         s.name = "Scene";
+        s.id = allocate_id();
         scenes.push_back(std::move(s));
         active_index = 0;
     }
+
+    // 把 host 嵌套 target 是否会成环（target 自身，或 target 递归可达 host）
+    bool would_create_scene_cycle(SceneId host, SceneId target) const {
+        if (host == target) return true;
+        std::vector<SceneId> stack;
+        std::unordered_set<SceneId> visited;
+        stack.push_back(target);
+        int guard = 0;
+        while (!stack.empty() && guard++ < 100000) {
+            SceneId cur = stack.back(); stack.pop_back();
+            if (cur == host) return true;
+            if (!visited.insert(cur).second) continue;
+            const Scene* s = find_scene(cur);
+            if (!s) continue;
+            for (auto& l : s->layers())
+                if (l->is_comp && l->nested_scene_id != 0) stack.push_back(l->nested_scene_id);
+        }
+        return false;
+    }
+
+private:
+    SceneId next_scene_id_ = 1;
 };
 
 } // namespace z2z
