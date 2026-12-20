@@ -1,6 +1,7 @@
 #include "output.h"
 #include "audio.h"
 #include <cstring>
+#include <cmath>
 #include <filesystem>
 #include <ctime>
 #include <objbase.h>
@@ -67,11 +68,13 @@ bool FfmpegPipeOutput::start(const wchar_t* path, UINT width, UINT height, int f
     SetHandleInformation(video_write, HANDLE_FLAG_INHERIT, 0);   // 写端不可继承
 
     // 命令行（直接启动 ffmpeg.exe，不经 cmd.exe）
-    std::wstring cmdline = L"\"" + ffmpeg_path + L"\" -y -f rawvideo -pix_fmt rgba -s "
+    // -thread_queue_size 1024：给视频/音频输入充足队列，避免探测延迟与音画起跑错位
+    std::wstring cmdline = L"\"" + ffmpeg_path + L"\" -y "
+        + L"-thread_queue_size 1024 -f rawvideo -pix_fmt rgba -s "
         + std::to_wstring(width) + L"x" + std::to_wstring(height)
         + L" -r " + std::to_wstring(fps) + L" -i -";
     if (audio_on) {
-        cmdline += L" -f f32le -ar 48000 -ac 2 -i \"" + audio_pipe_name_ + L"\""
+        cmdline += L" -thread_queue_size 1024 -f f32le -ar 48000 -ac 2 -i \"" + audio_pipe_name_ + L"\""
                  + L" -map 0:v:0 -map 1:a:0";
     }
     cmdline += L" -c:v " + enc + L" " + rate_params + L" -pix_fmt yuv420p" + preset;
@@ -106,6 +109,11 @@ bool FfmpegPipeOutput::start(const wchar_t* path, UINT width, UINT height, int f
     frames_written_ = 0;
     queue_.clear();
     { std::lock_guard<std::mutex> lk(audio_mtx_); audio_q_.clear(); }
+    last_frame_ = OutputFrame{};          // 清空最近帧缓冲
+    paused_ = false;
+    paused_duration_ = 0.0;
+    target_fps_ = fps;
+    rec_start_tp_ = std::chrono::steady_clock::now();   // t=0 统一时间基准
     running_ = true;
     audio_enabled_ = audio_on;
     video_thread_ = std::thread(&FfmpegPipeOutput::writer_loop, this);
@@ -149,6 +157,28 @@ void FfmpegPipeOutput::push_audio(const float* samples, size_t frames) {
     audio_q_.emplace_back(samples, samples + frames * 2);
 }
 
+void FfmpegPipeOutput::set_paused(bool p) {
+    bool was = paused_.exchange(p);
+    if (p && !was) {
+        pause_start_tp_ = std::chrono::steady_clock::now();
+    } else if (!p && was) {
+        paused_duration_.fetch_add(
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - pause_start_tp_).count());
+    }
+}
+
+// 写一帧原始 RGBA 到 FFmpeg stdin，并递增已写帧计数
+void FfmpegPipeOutput::write_video_frame(const OutputFrame& f) {
+    DWORD written = 0;
+    if (!WriteFile(video_pipe_write_, f.data.data(), (DWORD)f.data.size(), &written, nullptr)
+        || written != f.data.size()) {
+        std::printf("[output] ffmpeg video pipe write failed, aborting\n");
+        running_ = false;
+        return;
+    }
+    frames_written_.fetch_add(1);
+}
+
 void FfmpegPipeOutput::audio_writer_loop() {
     HANDLE h = audio_pipe_;
     if (h == INVALID_HANDLE_VALUE) { audio_enabled_ = false; return; }
@@ -184,26 +214,40 @@ void FfmpegPipeOutput::audio_writer_loop() {
 
 void FfmpegPipeOutput::writer_loop() {
     while (running_) {
+        if (paused_) { Sleep(1); continue; }   // 暂停期间冻结，不推进帧
+
         OutputFrame f;
         if (queue_.try_pop(f)) {
-            DWORD written = 0;
-            if (!WriteFile(video_pipe_write_, f.data.data(), (DWORD)f.data.size(), &written, nullptr)
-                || written != f.data.size()) {
-                std::printf("[output] ffmpeg video pipe write failed, aborting\n");
-                running_ = false;
-                break;
+            last_frame_ = std::move(f);   // 更新最近帧（供补帧，move 免深拷贝）
+
+            // 按真实耗时计算目标帧数（t=0 对齐，排除暂停）
+            double elapsed = std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - rec_start_tp_).count()
+                - paused_duration_.load();
+            int64_t target = (int64_t)std::floor(elapsed * (double)target_fps_);
+            int64_t written = frames_written_.load();
+
+            if (written > target) continue;   // 超速：丢弃本帧
+            write_video_frame(last_frame_);
+            if (!running_) break;
+
+            // 掉帧补齐：用最近帧连续补写差值，直到帧数追平目标（单次上限 2 秒防写爆）
+            while (running_ && frames_written_.load() < target) {
+                int64_t gap = target - frames_written_.load();
+                if (gap > (int64_t)target_fps_ * 2) break;
+                write_video_frame(last_frame_);
             }
-            frames_written_++;
         } else {
             Sleep(1);
         }
     }
+    // 停止：把队列里剩余帧写掉（不再补帧）
     OutputFrame f;
     while (queue_.try_pop(f)) {
         DWORD written = 0;
         if (!WriteFile(video_pipe_write_, f.data.data(), (DWORD)f.data.size(), &written, nullptr)
             || written != f.data.size()) break;
-        frames_written_++;
+        frames_written_.fetch_add(1);
     }
     // 视频线程独占关闭写入端，向 FFmpeg 发送 EOF
     if (video_pipe_write_ != INVALID_HANDLE_VALUE) {
@@ -211,8 +255,8 @@ void FfmpegPipeOutput::writer_loop() {
         CloseHandle(video_pipe_write_);
         video_pipe_write_ = INVALID_HANDLE_VALUE;
     }
-    std::printf("[output] recording stopped (%llu frames)\n",
-                (unsigned long long)frames_written_.load());
+    std::printf("[output] recording stopped (%lld frames)\n",
+                (long long)frames_written_.load());
 }
 
 // ---- Recorder ----
@@ -260,7 +304,9 @@ bool Recorder::start(const wchar_t* path, const AppSettings& settings) {
     cur_ = 0;
     paused_ = false;
     paused_duration_ = 0.0;
+    audio_on_ = settings.enable_audio_recording;
     start_time_ = std::chrono::steady_clock::now();
+    last_audio_tp_ = start_time_;
     next_capture_ = start_time_;
     current_path_ = path;
     started_ = true;
@@ -281,6 +327,7 @@ void Recorder::pause() {
     if (!started_ || paused_) return;
     paused_ = true;
     pause_start_ = std::chrono::steady_clock::now();
+    output_.set_paused(true);
 }
 
 void Recorder::resume() {
@@ -290,6 +337,8 @@ void Recorder::resume() {
     // 恢复时重置首帧与节拍器，避免灌入暂停期间的过期帧/音频
     first_frame_ = true;
     next_capture_ = std::chrono::steady_clock::now();
+    last_audio_tp_ = next_capture_;
+    output_.set_paused(false);
 }
 
 void Recorder::toggle_pause() {
@@ -301,8 +350,22 @@ void Recorder::capture_frame(ID3D11DeviceContext* ctx, ID3D11Texture2D* scene_te
                              const SceneCollection* collection, const ScreenToWorldZ0& z0) {
     if (!started_ || paused_) return;   // 暂停期间不推视频/音频
 
-    // 固定节拍器：高刷屏下只在 1/fps 时间片捕获
     auto now = std::chrono::steady_clock::now();
+
+    // 音频：按真实时间持续投喂，与视频帧入队解耦（48kHz 连续流，静音也投喂）
+    if (audio_on_ && mixer && scene) {
+        double aelapsed = std::chrono::duration<double>(now - last_audio_tp_).count();
+        size_t af = (size_t)(aelapsed * 48000.0);
+        if (af > 0) {
+            std::vector<float> abuf(af * 2);
+            mixer->mix(scene, collection, z0, af, abuf.data(), nullptr);
+            output_.push_audio(abuf.data(), af);
+            last_audio_tp_ += std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                std::chrono::duration<double>((double)af / 48000.0));
+        }
+    }
+
+    // 固定节拍器：高刷屏下只在 1/fps 时间片捕获视频
     if (now < next_capture_) return;
 
     int prev = 1 - cur_;
@@ -320,14 +383,7 @@ void Recorder::capture_frame(ID3D11DeviceContext* ctx, ID3D11Texture2D* scene_te
                             (size_t)width_ * 4);
             }
             ctx->Unmap(staging_[prev], 0);
-            bool enqueued = output_.push_frame(std::move(f));
-            // 仅当视频帧成功入队时才同步推对应音频，避免首帧/丢帧导致长期音画漂移
-            if (enqueued && mixer && scene) {
-                size_t af = 48000 / fps_;
-                std::vector<float> abuf(af * 2);
-                mixer->mix(scene, collection, z0, af, abuf.data(), nullptr);
-                output_.push_audio(abuf.data(), af);
-            }
+            output_.push_frame(std::move(f));   // 视频补帧/抽帧由 writer 线程按 CFR 处理
         }
     }
 
@@ -360,7 +416,7 @@ static std::wstring exe_dir() {
 }
 
 std::wstring recordings_dir(const AppSettings& s) {
-    std::wstring dir = s.recording_dir.empty() ? (exe_dir() + L"\\recordings")
+    std::wstring dir = s.recording_dir.empty() ? default_recordings_dir()
                                                : wide_from_utf8(s.recording_dir);
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);

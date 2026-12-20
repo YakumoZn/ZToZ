@@ -2,6 +2,7 @@
 #include <nlohmann/json.hpp>
 #include <fstream>
 #include <cstdio>
+#include <shlobj.h>   // SHGetKnownFolderPath / FOLDERID_Videos
 
 using nlohmann::json;
 
@@ -39,6 +40,16 @@ std::wstring wide_from_utf8(const std::string& s) {
     return out;
 }
 
+std::wstring default_recordings_dir() {
+    PWSTR p = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Videos, KF_FLAG_CREATE, nullptr, &p)) && p) {
+        std::wstring dir(p);
+        CoTaskMemFree(p);
+        return dir;
+    }
+    return exe_dir() + L"\\recordings";   // 回退：无法获取系统 Videos 时用程序目录
+}
+
 bool load_settings(AppSettings& s, const wchar_t* path) {
     std::ifstream ifs(path, std::ios::binary);
     if (!ifs) return false;
@@ -48,7 +59,8 @@ bool load_settings(AppSettings& s, const wchar_t* path) {
 
     if (j.contains("hide_from_capture")) s.hide_from_capture = j["hide_from_capture"].get<bool>();
     if (j.contains("language"))          s.language = j["language"].get<std::string>();
-    if (j.contains("check_updates"))     s.check_updates = j["check_updates"].get<bool>();
+    if (j.contains("auto_check_updates")) s.auto_check_updates = j["auto_check_updates"].get<bool>();
+    else if (j.contains("check_updates"))   s.auto_check_updates = j["check_updates"].get<bool>();   // 兼容旧 config.json
     if (j.contains("ignored_update_version")) s.ignored_update_version = j["ignored_update_version"].get<std::string>();
     if (j.contains("canvas_width"))       s.canvas_width = j["canvas_width"].get<int>();
     if (j.contains("canvas_height"))      s.canvas_height = j["canvas_height"].get<int>();
@@ -74,7 +86,7 @@ bool save_settings(const AppSettings& s, const wchar_t* path) {
     json j;
     j["hide_from_capture"] = s.hide_from_capture;
     j["language"] = s.language;
-    j["check_updates"] = s.check_updates;
+    j["auto_check_updates"] = s.auto_check_updates;
     j["ignored_update_version"] = s.ignored_update_version;
     j["canvas_width"] = s.canvas_width;
     j["canvas_height"] = s.canvas_height;

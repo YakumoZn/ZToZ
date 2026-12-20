@@ -19,6 +19,8 @@ public:
 
     // consumerDevice = 合成设备 B；采集设备 A 在找到显示器输出适配器后惰性创建
     bool init(ID3D11Device* consumerDevice);
+    // 指定显示器：仅采集该 HMONITOR 对应的 DXGI Output（游戏全屏兜底用）
+    bool init(ID3D11Device* consumerDevice, HMONITOR monitor);
     void shutdown();   // 安全停止 + join（幂等）
 
     SyncResult begin_read(SharedFrameSlot*& out) { return swap_.begin_read(out); }
@@ -41,6 +43,7 @@ private:
     ID3D11Device* devA_ = nullptr;           // 设备 A（采集，在输出适配器上创建）
     ID3D11DeviceContext* ctxA_ = nullptr;
     IDXGIOutputDuplication* dup_ = nullptr;
+    HMONITOR monitor_ = nullptr;             // 目标显示器（空 = 任意首个输出）
 
     SharedTextureSwapChain swap_;
     std::thread thread_;

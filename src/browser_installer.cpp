@@ -53,7 +53,7 @@ static std::wstring z2z_dir() {
 
 // WinHTTP 流式下载到 out_path（跟随重定向，实时更新进度，支持取消）
 static bool http_download(const std::wstring& url, const std::wstring& out_path) {
-    HINTERNET session = WinHttpOpen(L"ZToZ/0.2.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+    HINTERNET session = WinHttpOpen(L"ZToZ/0.3.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                                     WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!session) { set_error("WinHttpOpen"); return false; }
 

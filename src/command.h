@@ -12,12 +12,14 @@ namespace z2z {
 struct CompositionCommand {
     enum class Type {
         Set2D, Set3D, SetIs3D, SetAnchor, SetVisible, SetName, SetSource,
-        MoveLayer, AddLayer, RemoveLayer, SetCamera,
+        MoveLayer, MoveLayerTo, AddLayer, RemoveLayer, SetCamera,
         SwitchScene, NewScene, RenameScene, DeleteScene, NewProject, DuplicateLayer,
         AddNull, SetParent, AddAudio, SetAudio,
         SetComp, DuplicateScene, FitToCanvas,
         AddSolid, SetSolidColor, AddComp, SetCompTarget,
-        AddText, SetText, AddMedia, SetMedia, AddBrowser, SetBrowser,
+        AddText, SetText, AddMedia, SetMedia, AddBrowser, SetBrowser, SetLocked,
+        SetCameraParent, AddWindowCapture, SetWindowCapture, AddGameCapture, SetGameCapture,
+        SetOpacity, AddLayerEffect, RemoveLayerEffect, MoveLayerEffect, SetLayerEffectEnabled, UpdateLayerEffect,
     };
     Type type = Type::Set2D;
     LayerId layer = 0;
@@ -65,6 +67,19 @@ struct CompositionCommand {
     DirectX::XMFLOAT3 cam_pos{0, 0, 0};
     DirectX::XMFLOAT3 cam_tgt{0, 0, 0};
     float fov = 60;
+    // AddWindowCapture / SetWindowCapture
+    WindowCaptureProps window_props;
+    // AddGameCapture / SetGameCapture
+    GameCaptureProps game_props;
+    // SetOpacity
+    float opacity = 1.0f;
+    // 效果栈命令（Add/Remove/Move/SetEnabled/Update LayerEffect）
+    int effect_type = 0;            // EffectType
+    uint64_t effect_instance = 0;   // 效果实例 id
+    int effect_dir = 0;             // MoveLayerEffect：-1 上移 / +1 下移
+    bool effect_enabled = true;
+    CropEffectParams crop_params;
+    ChromaKeyEffectParams chroma_key_params;
 };
 
 class CompositionCommandQueue {

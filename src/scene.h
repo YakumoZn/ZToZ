@@ -16,6 +16,7 @@
 #include <unordered_set>
 #include <string>
 #include <cmath>
+#include "effects/effect_interface.h"
 
 namespace z2z {
 
@@ -95,7 +96,7 @@ struct SolidColorSource final : Z2ZSource {
         uint32_t g = (uint32_t)(clamp01(rgba[1]) * a * 255.0f + 0.5f);
         uint32_t b = (uint32_t)(clamp01(rgba[2]) * a * 255.0f + 0.5f);
         uint32_t alpha = (uint32_t)(a * 255.0f + 0.5f);
-        uint32_t px = (alpha << 24) | (b << 16) | (g << 8) | r;   // 0xAABBGGRR（预乘）
+        uint32_t px = (alpha << 24) | (b << 16) | (g << 8) | r;   // 0xAABBGGRR（预乘，PS 先还原直通色再统一预乘）
         ctx->UpdateSubresource(tex, 0, nullptr, &px, 4, 0);
         color[0] = rgba[0]; color[1] = rgba[1]; color[2] = rgba[2]; color[3] = rgba[3];
     }
@@ -201,6 +202,32 @@ struct BrowserProps {
     bool refresh_on_activate = false;
 };
 
+// 窗口采集属性（is_window 时 source 指向 WindowCaptureSource；随 .z2z/History 序列化）
+struct WindowCaptureProps {
+    std::string exe_name;      // 目标进程名（重连优先级：精确匹配 → 同 exe+class → 同 exe）
+    std::string window_class;
+    std::string title;
+    int method = 0;            // 0=Auto(WGC) 1=WGC 2=GDI(PrintWindow)
+    bool client_area = true;
+    bool capture_cursor = true;
+    bool hide_border = true;
+    bool allow_transparency = false;
+};
+
+// 游戏采集属性（is_game 时 source 指向 GameCaptureSource；三模式 + DXGI 兜底）
+struct GameCaptureProps {
+    int mode = 0;              // 0=AnyFullscreen 1=SpecificWindow 2=HotkeyForeground
+    std::string target_exe;
+    std::string target_class;
+    std::string target_title;
+    int hotkey = 0;            // 0=F9 1=F10 2=F11 3=F12 4=Ctrl+Shift+G
+    bool capture_cursor = true;
+    bool client_area = true;
+    bool hide_border = true;
+    bool allow_transparency = false;
+    bool dxgi_fallback = true;
+};
+
 class Scene;  // 前置声明（供 Layer 的带父级矩阵方法使用）
 
 // 统一图层：同时保存 2D 与 3D 变换。
@@ -208,6 +235,7 @@ struct Layer {
     LayerId id = 0;
     std::string name;
     bool visible = true;
+    bool locked = false;            // 图层锁定：预览区禁止选中/拖拽，列表仍可选中编辑
     bool is_3d = false;             // AE 式 3D 开关
     bool anchor_to_world = false;   // 2D 锚定到 z=0（参与 3D 投影）
     bool init_3d = false;           // 是否已从 2D 初始化过 3D 变换
@@ -230,9 +258,21 @@ struct Layer {
     bool is_browser = false;
     BrowserProps browser_props;
 
+    // 窗口采集图层字段（is_window 时 source 指向 WindowCaptureSource）
+    bool is_window = false;
+    WindowCaptureProps window_props;
+
+    // 游戏采集图层字段（is_game 时 source 指向 GameCaptureSource）
+    bool is_game = false;
+    GameCaptureProps game_props;
+
     // 嵌套合成图层字段（is_comp 时 source 为空，渲染时读 nested_scene_id 的离屏纹理）
     bool is_comp = false;
     SceneId nested_scene_id = 0;
+
+    // ---- 单 Pass 视觉滤镜（不透明度保留核心属性；其余迁入效果栈）----
+    float opacity = 1.0f;                       // 不透明度 [0,1]
+    std::vector<LayerEffect> effects;           // 可扩展效果栈（裁剪/色度键/未来调色模糊等）
 
     // 音频图层字段
     bool is_audio = false;          // 音频图层（不参与画面绘制）
@@ -295,6 +335,54 @@ struct Layer {
         return XMVectorSet(c.x, c.y, 0.0f, 1.0f);
     }
 
+    // ---- 效果栈辅助 ----
+    LayerEffect* find_effect(EffectType t) {
+        for (auto& e : effects) if (e.type == t) return &e;
+        return nullptr;
+    }
+    const LayerEffect* find_effect(EffectType t) const {
+        for (auto& e : effects) if (e.type == t) return &e;
+        return nullptr;
+    }
+    // 源像素尺寸（裁剪换算用；源尺寸未知/过小回退 layer w/h）
+    void source_size(int& sw, int& sh) const {
+        if (source && source->width > 1 && source->height > 1) { sw = source->width; sh = source->height; }
+        else { sw = (int)(w > 1.0f ? w : 1.0f); sh = (int)(h > 1.0f ? h : 1.0f); }
+    }
+    // 像素裁剪 → 归一化比例（经效果注册表委托 apply_crop；保证至少 1px）
+    void crop_normalized(float& cl, float& cr, float& ct, float& cb) const {
+        cl = cr = ct = cb = 0.0f;
+        const LayerEffect* e = find_effect(EffectType::Crop);
+        if (!e || !e->enabled) return;
+        const IEffectHandler* h = find_effect_handler(EffectType::Crop);
+        if (h) h->apply_crop(*this, *e, cl, ct, cr, cb);
+    }
+
+    // ---- 裁剪后局部四角点（与 kQuad 顶点同序，供选框/拾取使用；原地裁剪未裁区纹丝不动）----
+    void cropped_corners(XMFLOAT2 out[4]) const {
+        float cl, cr, ct, cb; crop_normalized(cl, cr, ct, cb);
+        if (!is_3d) {   // 2D y-down：TL, TR, BR, BL（顺时针）
+            out[0] = XMFLOAT2{cl - 0.5f, ct - 0.5f};
+            out[1] = XMFLOAT2{0.5f - cr, ct - 0.5f};
+            out[2] = XMFLOAT2{0.5f - cr, 0.5f - cb};
+            out[3] = XMFLOAT2{cl - 0.5f, 0.5f - cb};
+        } else {        // 3D y-up：BL, BR, TR, TL（顺时针）
+            out[0] = XMFLOAT2{cl - 0.5f, cb - 0.5f};
+            out[1] = XMFLOAT2{0.5f - cr, cb - 0.5f};
+            out[2] = XMFLOAT2{0.5f - cr, 0.5f - ct};
+            out[3] = XMFLOAT2{cl - 0.5f, 0.5f - ct};
+        }
+    }
+    // 局部点是否落在裁剪后矩形内
+    bool local_inside(float lx, float ly) const {
+        float cl, cr, ct, cb; crop_normalized(cl, cr, ct, cb);
+        float xmin = cl - 0.5f, xmax = 0.5f - cr;
+        float ymin, ymax;
+        if (is_3d) { ymin = cb - 0.5f; ymax = 0.5f - ct; }
+        else       { ymin = ct - 0.5f; ymax = 0.5f - cb; }
+        return lx >= xmin && lx <= xmax && ly >= ymin && ly <= ymax;
+    }
+
     // ---- 父级传递帧：只含旋转+平移，不含自身几何缩放 ----
     // 2D 屏幕空间传递帧（剔除 w/h）
     XMMATRIX screen_parent_frame() const {
@@ -330,6 +418,7 @@ struct Layer {
 };
 
 struct SceneCamera {
+    LayerId parent_id = 0;           // 父级图层 id（0 = 无父级，世界原点）
     XMFLOAT3 position{0, 0, -5};
     XMFLOAT3 target{0, 0, 0};
     XMFLOAT3 up{0, 1, 0};
@@ -344,6 +433,13 @@ struct SceneCamera {
         return XMMatrixPerspectiveFovLH(XMConvertToRadians(fov_deg), aspect, near_plane, far_plane);
     }
     XMMATRIX view_proj(float aspect) const { return view() * proj(aspect); }
+
+    // ---- 父级世界帧合成（定义在 Scene 之后）----
+    XMMATRIX parent_frame(const Scene* scene, const ScreenToWorldZ0& z0) const;
+    XMVECTOR world_position(const Scene* scene, const ScreenToWorldZ0& z0) const;
+    XMVECTOR world_target(const Scene* scene, const ScreenToWorldZ0& z0) const;
+    XMVECTOR world_up(const Scene* scene, const ScreenToWorldZ0& z0) const;
+    XMMATRIX view_with_parent(const Scene* scene, const ScreenToWorldZ0& z0) const;
 };
 
 struct Segment {
@@ -404,6 +500,7 @@ public:
         layers_.clear();
         index_.clear();
         next_layer_id_ = 1;
+        camera.parent_id = 0;        // 清空图层后摄像机不再挂父级
         mark_dirty();
     }
 
@@ -414,6 +511,8 @@ public:
         for (auto& l : layers_) {
             if (l->parent_id == id) reparent_layer(l->id, 0, z0);
         }
+        // 摄像机父级指向被删图层时安全解绑（保持原地不动）
+        if (camera.parent_id == id) reparent_camera(0, z0);
         std::shared_ptr<Layer> sp = it->second;
         index_.erase(it);
         for (auto vit = layers_.begin(); vit != layers_.end(); ++vit) {
@@ -424,6 +523,8 @@ public:
 
     // AE 式「绑定/解绑保持原地不动」（定义在 Scene 之后，依赖带父级链矩阵）
     void reparent_layer(LayerId child_id, LayerId new_parent_id, const ScreenToWorldZ0& z0);
+    // 摄像机父级「绑定/解绑保持原地不动」（定义在 Scene 之后）
+    void reparent_camera(LayerId new_parent_id, const ScreenToWorldZ0& z0);
 
     // dir = -1 上移（向更顶），dir = +1 下移
     void move_layer(LayerId id, int dir) {
@@ -434,6 +535,20 @@ public:
                     std::swap(layers_[i], layers_[t]);
                     mark_dirty();
                 }
+                return;
+            }
+        }
+    }
+
+    // 拖拽排序：把图层移动到目标下标（先移除再插入），父子级按 id 存储不受影响
+    void move_layer_to(LayerId id, size_t target_index) {
+        for (size_t i = 0; i < layers_.size(); ++i) {
+            if (layers_[i]->id == id) {
+                std::shared_ptr<Layer> sp = layers_[i];
+                layers_.erase(layers_.begin() + i);
+                if (target_index > layers_.size()) target_index = layers_.size();
+                layers_.insert(layers_.begin() + target_index, sp);
+                mark_dirty();
                 return;
             }
         }
@@ -555,6 +670,54 @@ inline void Scene::reparent_layer(LayerId child_id, LayerId new_parent_id, const
         }
         child->rotation_deg = XMFLOAT3{XMConvertToDegrees(pitch), XMConvertToDegrees(yaw), XMConvertToDegrees(roll)};
     }
+    mark_dirty();
+}
+
+// ---- 摄像机父级世界帧合成 ----
+// 摄像机模型与图层不同：位姿是 (position, target, up) 的 LookAt 语义。
+// 世界位姿 = 父级图层世界帧（旋转+平移+缩放）作用于局部 (position/target/up)。
+inline XMMATRIX SceneCamera::parent_frame(const Scene* scene, const ScreenToWorldZ0& z0) const {
+    if (parent_id == 0 || !scene) return XMMatrixIdentity();
+    auto p = scene->layer(parent_id);
+    if (!p) return XMMatrixIdentity();
+    return p->world_parent_frame(z0) * p->world_parent_chain(scene, z0);
+}
+
+inline XMVECTOR SceneCamera::world_position(const Scene* scene, const ScreenToWorldZ0& z0) const {
+    return XMVector3TransformCoord(XMLoadFloat3(&position), parent_frame(scene, z0));
+}
+
+inline XMVECTOR SceneCamera::world_target(const Scene* scene, const ScreenToWorldZ0& z0) const {
+    return XMVector3TransformCoord(XMLoadFloat3(&target), parent_frame(scene, z0));
+}
+
+inline XMVECTOR SceneCamera::world_up(const Scene* scene, const ScreenToWorldZ0& z0) const {
+    return XMVector3Normalize(XMVector3TransformNormal(XMLoadFloat3(&up), parent_frame(scene, z0)));
+}
+
+inline XMMATRIX SceneCamera::view_with_parent(const Scene* scene, const ScreenToWorldZ0& z0) const {
+    return XMMatrixLookAtLH(world_position(scene, z0), world_target(scene, z0), world_up(scene, z0));
+}
+
+// 摄像机父级「绑定/解绑保持原地不动」：记录当前世界位姿，换父后用逆帧反解局部位姿。
+inline void Scene::reparent_camera(LayerId new_parent_id, const ScreenToWorldZ0& z0) {
+    if (new_parent_id != 0 && !layer(new_parent_id)) return;   // 目标父级必须存在
+    LayerId old_parent = camera.parent_id;
+    XMVECTOR wp = camera.world_position(this, z0);
+    XMVECTOR wt = camera.world_target(this, z0);
+    XMVECTOR wu = camera.world_up(this, z0);
+    camera.parent_id = new_parent_id;
+    XMMATRIX parent_m = camera.parent_frame(this, z0);
+    float detf = XMVectorGetX(XMMatrixDeterminant(parent_m));
+    if (detf > -1e-6f && detf < 1e-6f) {
+        // 奇异矩阵（如父级某轴缩放为 0）：回退原父级，跳过反解，杜绝 NaN 把摄像机飞出视口
+        camera.parent_id = old_parent;
+        return;
+    }
+    XMMATRIX inv = XMMatrixInverse(nullptr, parent_m);
+    XMStoreFloat3(&camera.position, XMVector3TransformCoord(wp, inv));
+    XMStoreFloat3(&camera.target,   XMVector3TransformCoord(wt, inv));
+    XMStoreFloat3(&camera.up,       XMVector3Normalize(XMVector3TransformNormal(wu, inv)));
     mark_dirty();
 }
 

@@ -64,20 +64,30 @@ public:
     void stop() override;
     bool push_frame(OutputFrame&& frame) override;
     void push_audio(const float* samples, size_t frames);
+    void set_paused(bool p);
     bool recording() const override { return running_.load(); }
-    uint64_t frame_count() const override { return frames_written_.load(); }
+    uint64_t frame_count() const override { return (uint64_t)frames_written_.load(); }
     const std::string& last_error() const { return last_error_; }
 private:
     void writer_loop();
     void audio_writer_loop();
+    void write_video_frame(const OutputFrame& f);   // 写一帧并递增计数
 
     std::string last_error_;                            // 最近一次启动失败原因
     HANDLE video_pipe_write_ = INVALID_HANDLE_VALUE;  // 视频写线程独占
     HANDLE proc_ = nullptr;                            // FFmpeg 进程（主线程独占）
     std::thread video_thread_;
     std::atomic<bool> running_{false};
-    std::atomic<uint64_t> frames_written_{0};
+    std::atomic<int64_t> frames_written_{0};          // 已写视频帧数（CFR 基准）
     FrameQueue queue_{16};
+
+    // CFR 补帧/抽帧状态（仅 video 线程读写，start 前由主线程初始化）
+    std::chrono::steady_clock::time_point rec_start_tp_{};   // t=0 统一时间基准
+    int target_fps_ = 60;
+    OutputFrame last_frame_;                                 // 最近一帧 CPU 缓冲（补帧用）
+    std::atomic<bool> paused_{false};                        // 暂停冻结
+    std::chrono::steady_clock::time_point pause_start_tp_{}; // 仅主线程写
+    std::atomic<double> paused_duration_{0.0};               // 累计暂停秒数
 
     HANDLE audio_pipe_ = INVALID_HANDLE_VALUE;         // 音频写线程独占
     std::wstring audio_pipe_name_;
@@ -122,6 +132,8 @@ private:
     std::chrono::steady_clock::time_point next_capture_{};
     std::chrono::steady_clock::time_point pause_start_{};
     double paused_duration_ = 0.0;   // 累计暂停时长（秒）
+    bool audio_on_ = false;          // 是否录制音频
+    std::chrono::steady_clock::time_point last_audio_tp_{};  // 上次音频投喂时间
     std::wstring current_path_;
 };
 

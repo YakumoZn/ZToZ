@@ -214,10 +214,10 @@ void AudioMixer::mix_into(const Scene* scene, const SceneCollection* collection,
                           std::vector<std::pair<float, float>>* levels, int depth) {
     if (!scene) return;
 
-    XMVECTOR cam_pos = XMLoadFloat3(&scene->camera.position);
-    XMVECTOR cam_tgt = XMLoadFloat3(&scene->camera.target);
+    XMVECTOR cam_pos = scene->camera.world_position(scene, z0);
+    XMVECTOR cam_tgt = scene->camera.world_target(scene, z0);
     XMVECTOR forward = XMVector3Normalize(cam_tgt - cam_pos);
-    XMVECTOR up = XMLoadFloat3(&scene->camera.up);
+    XMVECTOR up = scene->camera.world_up(scene, z0);
     XMVECTOR right = XMVector3Normalize(XMVector3Cross(up, forward));
 
     std::vector<float> src(frames * 2);
@@ -367,10 +367,10 @@ void AudioMixer::spatial_gain(const Layer* l, const Scene* scene, const ScreenTo
                               float* lg, float* rg) {
     *lg = 0.0f; *rg = 0.0f;
     if (!l || !scene) return;
-    XMVECTOR cam_pos = XMLoadFloat3(&scene->camera.position);
-    XMVECTOR cam_tgt = XMLoadFloat3(&scene->camera.target);
+    XMVECTOR cam_pos = scene->camera.world_position(scene, z0);
+    XMVECTOR cam_tgt = scene->camera.world_target(scene, z0);
     XMVECTOR forward = XMVector3Normalize(cam_tgt - cam_pos);
-    XMVECTOR up = XMLoadFloat3(&scene->camera.up);
+    XMVECTOR up = scene->camera.world_up(scene, z0);
     XMVECTOR right = XMVector3Normalize(XMVector3Cross(up, forward));
     XMVECTOR spos = l->geometry_center_with_parent(scene, z0);
     XMVECTOR delta = spos - cam_pos;

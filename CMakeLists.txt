@@ -14,10 +14,20 @@ add_executable(z2z_render
     src/capture.cpp
     src/command.cpp
     src/ui.cpp
+    src/ui_preview.cpp
+    src/ui_layers.cpp
+    src/ui_properties.cpp
+    src/ui_mixer.cpp
+    src/ui_settings.cpp
+    src/effects/effect_registry.cpp
+    src/effects/effect_crop.cpp
+    src/effects/effect_chroma_key.cpp
     src/image.cpp
     src/project.cpp
     src/output.cpp
+    src/wgc_capture.cpp
     src/window_capture.cpp
+    src/game_capture.cpp
     src/settings.cpp
     src/i18n.cpp
     src/audio.cpp

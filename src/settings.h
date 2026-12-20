@@ -13,8 +13,8 @@ namespace z2z {
 struct AppSettings {
     // 常规
     bool hide_from_capture = false;   // 防止桌面采集套娃（WDA_EXCLUDEFROMCAPTURE）
-    std::string language = "zh-CN";   // 语言（lang/<language>.json）
-    bool check_updates = true;        // 启动时检查更新
+    std::string language = "en-US";   // 语言（lang/<language>.json），默认英文
+    bool auto_check_updates = true;   // 启动时自动检查更新（旧字段名 check_updates）
     std::string ignored_update_version; // 已跳过提示的版本
 
     // 视频
@@ -24,7 +24,7 @@ struct AppSettings {
     bool follow_scene_resolution = true;  // 跟随当前合成分辨率/帧率
 
     // 输出
-    std::string recording_dir;        // UTF-8；空 = 默认 <exe_dir>/recordings
+    std::string recording_dir;        // UTF-8；空 = 默认系统“视频”(Videos) 目录
     std::string encoder = "libx264";  // libx264 / h264_nvenc / h264_amf / h264_qsv
     std::string rate_control = "CRF"; // CRF / CBR
     int crf = 20;
@@ -50,6 +50,9 @@ bool save_settings(const AppSettings& s, const wchar_t* path);
 
 // <exe_dir>/config.json
 std::wstring settings_path();
+
+// 默认录制目录：当前用户系统“视频”(Videos) 文件夹；失败则回退 <exe_dir>/recordings
+std::wstring default_recordings_dir();
 
 // 可执行文件所在目录
 std::wstring exe_dir();

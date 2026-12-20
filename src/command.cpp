@@ -8,12 +8,22 @@
 
 namespace z2z {
 
+// 效果实例 id 单调计数器（AddLayerEffect 分配）
+static uint64_t s_effect_instance = 0;
+
+// 图层复制后重新分配效果实例 id（避免与原图层冲突）
+static void reinstance_effects(Layer& l) {
+    for (auto& fx : l.effects) fx.instance_id = ++s_effect_instance;
+}
+
 // 离散型变更：每条命令前压入一步快照
 static bool is_discrete_mutation(CompositionCommand::Type t) {
     switch (t) {
     case CompositionCommand::Type::AddLayer:
     case CompositionCommand::Type::RemoveLayer:
     case CompositionCommand::Type::MoveLayer:
+    case CompositionCommand::Type::MoveLayerTo:
+    case CompositionCommand::Type::SetLocked:
     case CompositionCommand::Type::SetName:
     case CompositionCommand::Type::SetIs3D:
     case CompositionCommand::Type::SetAnchor:
@@ -36,6 +46,15 @@ static bool is_discrete_mutation(CompositionCommand::Type t) {
     case CompositionCommand::Type::AddText:
     case CompositionCommand::Type::AddMedia:
     case CompositionCommand::Type::AddBrowser:
+    case CompositionCommand::Type::SetCameraParent:
+    case CompositionCommand::Type::AddWindowCapture:
+    case CompositionCommand::Type::SetWindowCapture:
+    case CompositionCommand::Type::AddGameCapture:
+    case CompositionCommand::Type::SetGameCapture:
+    case CompositionCommand::Type::AddLayerEffect:
+    case CompositionCommand::Type::RemoveLayerEffect:
+    case CompositionCommand::Type::MoveLayerEffect:
+    case CompositionCommand::Type::SetLayerEffectEnabled:
         return true;
     default:
         return false;
@@ -51,7 +70,9 @@ static bool is_continuous(CompositionCommand::Type t) {
         || t == CompositionCommand::Type::SetAudio
         || t == CompositionCommand::Type::SetText
         || t == CompositionCommand::Type::SetMedia
-        || t == CompositionCommand::Type::SetBrowser;
+        || t == CompositionCommand::Type::SetBrowser
+        || t == CompositionCommand::Type::SetOpacity
+        || t == CompositionCommand::Type::UpdateLayerEffect;
 }
 
 void CompositionCommandQueue::drain_into(SceneCollection& collection, SourceRegistry& sources,
@@ -120,6 +141,15 @@ void CompositionCommandQueue::drain_into(SceneCollection& collection, SourceRegi
         }
         case CompositionCommand::Type::MoveLayer: {
             if (sc) sc->move_layer(c.layer, c.dir);
+            break;
+        }
+        case CompositionCommand::Type::MoveLayerTo: {
+            if (sc) sc->move_layer_to(c.layer, (size_t)c.index);
+            break;
+        }
+        case CompositionCommand::Type::SetLocked: {
+            auto l = sc ? sc->layer(c.layer) : nullptr;
+            if (l) l->locked = c.flag;
             break;
         }
         case CompositionCommand::Type::AddLayer: {
@@ -192,6 +222,7 @@ void CompositionCommandQueue::drain_into(SceneCollection& collection, SourceRegi
                 auto copy = std::make_shared<Layer>(*l);
                 copy->id = 0;
                 copy->name = l->name + " (copy)";
+                reinstance_effects(*copy);
                 if (l->is_solid) {
                     // 纯色图层各自持有独立 1×1 纹理，复制时新建源避免颜色串扰
                     auto s = std::make_shared<SolidColorSource>();
@@ -230,6 +261,10 @@ void CompositionCommandQueue::drain_into(SceneCollection& collection, SourceRegi
         }
         case CompositionCommand::Type::SetParent: {
             if (sc) sc->reparent_layer(c.layer, c.parent, z0);
+            break;
+        }
+        case CompositionCommand::Type::SetCameraParent: {
+            if (sc) sc->reparent_camera(c.parent, z0);
             break;
         }
         case CompositionCommand::Type::AddAudio: {
@@ -277,6 +312,7 @@ void CompositionCommandQueue::drain_into(SceneCollection& collection, SourceRegi
                 for (auto& ol : src.layers()) {
                     auto nl = std::make_shared<Layer>(*ol);   // 深拷贝
                     nl->id = 0;
+                    reinstance_effects(*nl);
                     if (ol->is_solid) {
                         auto s = std::make_shared<SolidColorSource>();
                         s->name = ol->source ? ol->source->name : "Solid";
@@ -306,6 +342,10 @@ void CompositionCommandQueue::drain_into(SceneCollection& collection, SourceRegi
                         auto it = idmap.find(ol->parent_id);
                         nl->parent_id = (it != idmap.end()) ? it->second : 0;
                     }
+                }
+                if (copy.camera.parent_id != 0) {
+                    auto it = idmap.find(copy.camera.parent_id);
+                    copy.camera.parent_id = (it != idmap.end()) ? it->second : 0;
                 }
                 collection.scenes.push_back(std::move(copy));
                 collection.active_index = (int)collection.scenes.size() - 1;
@@ -457,13 +497,109 @@ void CompositionCommandQueue::drain_into(SceneCollection& collection, SourceRegi
                 l->browser_props = c.browser_props;
                 if (dims_changed && c.browser_props.width > 0 && c.browser_props.height > 0) {
                     if (l->is_3d) {
-                        // 3D：保持 scale.y 不变，按新宽高比更新 scale.x
                         l->scale.x = l->scale.y * ((float)c.browser_props.width / (float)c.browser_props.height);
                     } else {
-                        // 2D：同步显示尺寸，保证黄框与渲染比例 1:1
                         l->w = (float)c.browser_props.width;
                         l->h = (float)c.browser_props.height;
                     }
+                }
+            }
+            break;
+        }
+        case CompositionCommand::Type::AddWindowCapture: {
+            auto s = sources.get(c.source);
+            if (sc && s) {
+                auto l = std::make_shared<Layer>();
+                l->source = s;
+                l->name = s->name;
+                l->is_window = true;
+                l->window_props = c.window_props;
+                l->w = 400.0f; l->h = 300.0f;
+                l->x = (screen_w - l->w) * 0.5f;
+                l->y = (screen_h - l->h) * 0.5f;
+                sc->add_layer(l);
+            }
+            break;
+        }
+        case CompositionCommand::Type::SetWindowCapture: {
+            auto l = sc ? sc->layer(c.layer) : nullptr;
+            if (l && l->is_window) l->window_props = c.window_props;
+            break;
+        }
+        case CompositionCommand::Type::AddGameCapture: {
+            auto s = sources.get(c.source);
+            if (sc && s) {
+                auto l = std::make_shared<Layer>();
+                l->source = s;
+                l->name = s->name.empty() ? "Game" : s->name;
+                l->is_game = true;
+                l->game_props = c.game_props;
+                l->w = 640.0f; l->h = 360.0f;
+                l->x = (screen_w - l->w) * 0.5f;
+                l->y = (screen_h - l->h) * 0.5f;
+                sc->add_layer(l);
+            }
+            break;
+        }
+        case CompositionCommand::Type::SetGameCapture: {
+            auto l = sc ? sc->layer(c.layer) : nullptr;
+            if (l && l->is_game) l->game_props = c.game_props;
+            break;
+        }
+        case CompositionCommand::Type::SetOpacity: {
+            auto l = sc ? sc->layer(c.layer) : nullptr;
+            if (l) l->opacity = c.opacity < 0.0f ? 0.0f : (c.opacity > 1.0f ? 1.0f : c.opacity);
+            break;
+        }
+        case CompositionCommand::Type::AddLayerEffect: {
+            auto l = sc ? sc->layer(c.layer) : nullptr;
+            if (!l) break;
+            bool exists = false;
+            for (auto& e : l->effects) if (e.type == (EffectType)c.effect_type) { exists = true; break; }
+            if (exists) break;   // unique_per_layer 防重复
+            LayerEffect e;
+            e.instance_id = ++s_effect_instance;
+            e.type = (EffectType)c.effect_type;
+            e.enabled = c.effect_enabled;
+            e.crop = c.crop_params;
+            e.chroma_key = c.chroma_key_params;
+            l->effects.push_back(e);
+            break;
+        }
+        case CompositionCommand::Type::RemoveLayerEffect: {
+            auto l = sc ? sc->layer(c.layer) : nullptr;
+            if (!l) break;
+            for (auto it = l->effects.begin(); it != l->effects.end(); ++it)
+                if (it->instance_id == c.effect_instance) { l->effects.erase(it); break; }
+            break;
+        }
+        case CompositionCommand::Type::MoveLayerEffect: {
+            auto l = sc ? sc->layer(c.layer) : nullptr;
+            if (!l) break;
+            for (size_t i = 0; i < l->effects.size(); ++i) {
+                if (l->effects[i].instance_id == c.effect_instance) {
+                    int t = (int)i + c.effect_dir;
+                    if (t >= 0 && t < (int)l->effects.size()) std::swap(l->effects[i], l->effects[t]);
+                    break;
+                }
+            }
+            break;
+        }
+        case CompositionCommand::Type::SetLayerEffectEnabled: {
+            auto l = sc ? sc->layer(c.layer) : nullptr;
+            if (!l) break;
+            for (auto& e : l->effects) if (e.instance_id == c.effect_instance) { e.enabled = c.effect_enabled; break; }
+            break;
+        }
+        case CompositionCommand::Type::UpdateLayerEffect: {
+            auto l = sc ? sc->layer(c.layer) : nullptr;
+            if (!l) break;
+            for (auto& e : l->effects) {
+                if (e.instance_id == c.effect_instance) {
+                    e.enabled = c.effect_enabled;
+                    if (e.type == EffectType::Crop) e.crop = c.crop_params;
+                    else if (e.type == EffectType::ChromaKey) e.chroma_key = c.chroma_key_params;
+                    break;
                 }
             }
             break;

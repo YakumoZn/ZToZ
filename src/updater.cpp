@@ -30,32 +30,49 @@ bool is_newer_version(const std::string& remote, const std::string& local) {
     return rpat > lpat;
 }
 
-// WinHTTP HTTPS GET（超时 4 秒）；非 200 / 断网 / 超时均返回 false
-static bool http_get(const std::wstring& url, std::string& out_body) {
-    HINTERNET session = WinHttpOpen(L"ZToZ", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+// WinHTTP HTTPS GET：走系统代理/PAC、超时 10s；非 200 时把状态码/原因写入 out_error
+static bool http_get(const std::wstring& url, std::string& out_body, std::string& out_error) {
+    HINTERNET session = WinHttpOpen(L"ZToZ", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                     WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!session) return false;
+    if (!session) {
+        session = WinHttpOpen(L"ZToZ", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                              WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    }
+    if (!session) { out_error = "WinHttpOpen failed"; return false; }
 
     URL_COMPONENTS uc{};
     uc.dwStructSize = sizeof(uc);
-    wchar_t host[256] = {}, path[2048] = {};
+    wchar_t host[256] = {}, path[2048] = {}, extra[2048] = {};
     uc.lpszHostName = host; uc.dwHostNameLength = 256;
     uc.lpszUrlPath = path; uc.dwUrlPathLength = 2048;
+    uc.lpszExtraInfo = extra; uc.dwExtraInfoLength = 2048;
 
     bool ok = false;
-    if (WinHttpCrackUrl(url.c_str(), 0, 0, &uc)) {
+    if (!WinHttpCrackUrl(url.c_str(), 0, 0, &uc)) {
+        out_error = "URL parse failed";
+    } else {
+        // 拼合 lpszUrlPath 与 lpszExtraInfo（?per_page=20 等查询参数），避免被截断丢弃
+        std::wstring full_path(path);
+        if (extra[0]) full_path += extra;
+
         DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
         HINTERNET conn = WinHttpConnect(session, host, uc.nPort, 0);
-        if (conn) {
-            HINTERNET req = WinHttpOpenRequest(conn, L"GET", path, nullptr, WINHTTP_NO_REFERER,
-                                               WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
-            if (req) {
+        if (!conn) {
+            out_error = "connect failed";
+        } else {
+            HINTERNET req = WinHttpOpenRequest(conn, L"GET", full_path.c_str(), nullptr,
+                                               WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+            if (!req) {
+                out_error = "open request failed";
+            } else {
                 std::string ver_str(kAppVersion);
-                std::wstring ua = L"ZToZ/" + std::wstring(ver_str.begin(), ver_str.end());
-                WinHttpAddRequestHeaders(req, ua.c_str(), (DWORD)ua.size(), WINHTTP_ADDREQ_FLAG_ADD);
-                WinHttpAddRequestHeaders(req, L"Accept: application/vnd.github+json\r\n", (DWORD)-1, WINHTTP_ADDREQ_FLAG_ADD);
+                std::wstring ua = L"User-Agent: ZToZ/" + std::wstring(ver_str.begin(), ver_str.end()) + L"\r\n";
+                WinHttpAddRequestHeaders(req, ua.c_str(), (DWORD)ua.size(),
+                                         WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
+                WinHttpAddRequestHeaders(req, L"Accept: application/vnd.github+json\r\n", (DWORD)-1,
+                                         WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
 
-                DWORD t = 4000;
+                DWORD t = 10000;
                 WinHttpSetTimeouts(req, t, t, t, t);
                 if (WinHttpSendRequest(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0)
                     && WinHttpReceiveResponse(req, nullptr)) {
@@ -73,7 +90,11 @@ static bool http_get(const std::wstring& url, std::string& out_body) {
                         }
                         out_body = body;
                         ok = true;
+                    } else {
+                        out_error = "HTTP " + std::to_string(status);
                     }
+                } else {
+                    out_error = "request failed (timeout/network)";
                 }
                 WinHttpCloseHandle(req);
             }
@@ -86,16 +107,29 @@ static bool http_get(const std::wstring& url, std::string& out_body) {
 
 void check_for_updates_async(std::shared_ptr<UpdateInfo> result,
                              const std::string& local_version,
-                             const std::string& ignored_version) {
-    std::thread([result, local_version, ignored_version]() {
-        // 静默：任何失败/无更新都不弹错误
-        std::string url = "https://api.github.com/repos/" + std::string(kGithubRepo) + "/releases/latest";
+                             const std::string& ignored_version,
+                             bool manual) {
+    {
+        std::lock_guard<std::mutex> lk(result->mtx);
+        if (result->checking) return;   // 防并发重入
+        result->checking = true;
+        result->checked = false;
+        result->available = false;
+        result->error_msg.clear();
+        result->latest_version.clear();
+    }
+
+    std::thread([result, local_version, ignored_version, manual]() {
+        // 拉 Release 列表（按语义化版本选最高，自动忽略 browser-cef158 等扩展包 tag）
+        std::string url = "https://api.github.com/repos/" + std::string(kGithubRepo) + "/releases?per_page=20";
         std::wstring wurl(url.begin(), url.end());
 
-        std::string body;
-        if (!http_get(wurl, body)) {   // 404 / 断网 / 超时 / 非 200
+        std::string body, err;
+        if (!http_get(wurl, body, err)) {
             std::lock_guard<std::mutex> lk(result->mtx);
             result->checked = true;
+            result->checking = false;
+            result->error_msg = err;
             return;
         }
 
@@ -104,38 +138,65 @@ void check_for_updates_async(std::shared_ptr<UpdateInfo> result,
         catch (...) {
             std::lock_guard<std::mutex> lk(result->mtx);
             result->checked = true;
+            result->checking = false;
+            result->error_msg = "invalid JSON response";
             return;
         }
 
-        if (j.value("draft", false) || j.value("prerelease", false)) {
+        if (!j.is_array()) {
             std::lock_guard<std::mutex> lk(result->mtx);
             result->checked = true;
+            result->checking = false;
+            result->error_msg = "unexpected response";
             return;
         }
 
-        std::string tag = j.value("tag_name", "");
-        if (!is_newer_version(tag, local_version)) {
+        // 遍历：跳过 draft / prerelease / 非语义化 tag，选出版本号最高者
+        std::string best_tag, best_url, best_body;
+        int bmaj = 0, bmin = 0, bpat = 0;
+        bool found = false;
+        for (auto& rel : j) {
+            if (!rel.is_object()) continue;
+            if (rel.value("draft", false)) continue;
+            if (rel.value("prerelease", false)) continue;
+            std::string tag = rel.value("tag_name", "");
+            int ma, mi, pa;
+            if (!parse_semver(tag, ma, mi, pa)) continue;
+            bool higher = !found || ma > bmaj || (ma == bmaj && mi > bmin) || (ma == bmaj && mi == bmin && pa > bpat);
+            if (higher) {
+                best_tag = tag;
+                best_url = rel.value("html_url", "");
+                best_body = rel.value("body", "");
+                bmaj = ma; bmin = mi; bpat = pa;
+                found = true;
+            }
+        }
+
+        if (!found) {
             std::lock_guard<std::mutex> lk(result->mtx);
             result->checked = true;
+            result->checking = false;
+            result->error_msg = "no valid release";
             return;
         }
 
-        // 用户已跳过该版本则不再提示
+        bool newer = is_newer_version(best_tag, local_version);
+        bool ignored = false;
         int a, b, c, d, e, f;
-        if (parse_semver(tag, a, b, c) && parse_semver(ignored_version, d, e, f)
-            && a == d && b == e && c == f) {
-            std::lock_guard<std::mutex> lk(result->mtx);
-            result->checked = true;
-            return;
-        }
+        if (parse_semver(best_tag, a, b, c) && parse_semver(ignored_version, d, e, f)
+            && a == d && b == e && c == f) ignored = true;
 
         {
             std::lock_guard<std::mutex> lk(result->mtx);
-            result->version = tag;
-            result->html_url = j.value("html_url", "");
-            result->body = j.value("body", "");
-            result->available = true;
+            result->latest_version = best_tag;
             result->checked = true;
+            result->checking = false;
+            if (newer && (manual || !ignored)) {
+                result->version = best_tag;
+                result->html_url = best_url;
+                result->body = best_body;
+                result->available = true;
+            }
         }
     }).detach();
 }

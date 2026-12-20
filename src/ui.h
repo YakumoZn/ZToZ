@@ -26,6 +26,14 @@ struct UIState {
     bool show_settings = false;
     int settings_page = 0;         // 0=General, 1=Video, 2=Output
     bool show_status_bar = true;
+    bool show_preview = true;      // 面板显隐（View 菜单）
+    bool show_scenes = true;
+    bool show_layers = true;
+    bool show_properties = true;
+    bool show_mixer = true;
+    bool show_controls = true;
+    bool layout_initialized = false; // 首次运行是否已排布默认工作区
+    std::string pending_language;    // 语言切换延迟到帧首应用（避免帧中 i18n_load 失效 tr() 指针）
     AppSettings settings_backup;   // Settings 取消时回退
     bool import_image_requested = false; // 「图像」菜单项延后到弹窗关闭后导入
     bool import_media_requested = false; // 「媒体源」菜单项延后到弹窗关闭后选择文件
@@ -57,6 +65,14 @@ struct UIState {
     std::vector<AudioDeviceInfo> audio_devices;
     AudioCaptureKind audio_devices_kind = AudioCaptureKind::DesktopLoopback;
     bool audio_devices_stale = true;
+
+    // 吸管取色状态（全局屏幕取色，供色度键效果用）
+    bool eyedropper_active = false;
+    LayerId eyedropper_layer = 0;
+    uint64_t eyedropper_effect = 0;
+    float eyedropper_orig[3] = {0.0f, 1.0f, 0.0f};
+    float eyedropper_cur[3] = {0.0f, 1.0f, 0.0f};
+    bool eyedropper_skip_click = false;
 };
 
 bool ui_init(HWND hwnd, ID3D11Device* dev, ID3D11DeviceContext* ctx);

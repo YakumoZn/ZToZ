@@ -7,6 +7,15 @@ static constexpr DWORD kAcquireTimeoutMs = 16;   // 采集轮询超时（静态�
 
 bool DxgiDesktopCapture::init(ID3D11Device* consumerDevice) {
     consumer_dev_ = consumerDevice;
+    monitor_ = nullptr;
+    running_ = true;
+    thread_ = std::thread(&DxgiDesktopCapture::capture_loop, this);
+    return true;
+}
+
+bool DxgiDesktopCapture::init(ID3D11Device* consumerDevice, HMONITOR monitor) {
+    consumer_dev_ = consumerDevice;
+    monitor_ = monitor;
     running_ = true;
     thread_ = std::thread(&DxgiDesktopCapture::capture_loop, this);
     return true;
@@ -96,16 +105,22 @@ bool DxgiDesktopCapture::create_duplication() {
         IDXGIAdapter1* a = nullptr;
         HRESULT e = factory->EnumAdapters1(i, &a);
         if (e == DXGI_ERROR_NOT_FOUND) break;
-        if (FAILED(e)) {
-            std::printf("[capture] EnumAdapters1(%u) failed hr=0x%08X\n", i, (unsigned)e);
-            continue;
-        }
-        IDXGIOutput* o = nullptr;
-        if (SUCCEEDED(a->EnumOutputs(0, &o)) && o) {
-            adapter = a; output = o;   // 找到，跳出（adapter/output 不释放）
+        if (FAILED(e)) continue;
+        // 遍历该适配器所有输出，匹配目标显示器（monitor_ == nullptr 时取首个）
+        for (UINT j = 0; ; ++j) {
+            IDXGIOutput* o = nullptr;
+            if (a->EnumOutputs(j, &o) == DXGI_ERROR_NOT_FOUND) break;
+            if (!o) continue;
+            if (monitor_ != nullptr) {
+                DXGI_OUTPUT_DESC od{};
+                o->GetDesc(&od);
+                if (od.Monitor != monitor_) { o->Release(); continue; }
+            }
+            adapter = a; output = o;   // 找到（不释放）
             break;
         }
-        a->Release();   // 此适配器无输出，释放继续找
+        if (output) break;
+        a->Release();
     }
     factory->Release();
 

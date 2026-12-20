@@ -4,6 +4,8 @@
 #include "text_source.h"
 #include "media_source.h"
 #include "browser_source.h"
+#include "window_capture.h"
+#include "game_capture.h"
 #include <nlohmann/json.hpp>
 #include <fstream>
 #include <string>
@@ -80,6 +82,59 @@ static void load_camera(const json& j, SceneCamera& cam) {
     cam.position = get_vec3(j.value("position", json::array()), cam.position);
     cam.target   = get_vec3(j.value("target", json::array()), cam.target);
     if (j.contains("fov")) cam.fov_deg = j["fov"].get<float>();
+    cam.parent_id = j.value("parent_id", (LayerId)0);   // 暂存旧 id，稍后经 id_map 重映射
+}
+
+static json window_props_to_json(const WindowCaptureProps& p) {
+    json j;
+    j["exe_name"] = p.exe_name; j["window_class"] = p.window_class; j["title"] = p.title;
+    j["method"] = p.method;
+    j["client_area"] = p.client_area; j["capture_cursor"] = p.capture_cursor;
+    j["hide_border"] = p.hide_border; j["allow_transparency"] = p.allow_transparency;
+    return j;
+}
+static WindowCaptureProps window_props_from_json(const json& j) {
+    WindowCaptureProps p;
+    p.exe_name = j.value("exe_name", ""); p.window_class = j.value("window_class", ""); p.title = j.value("title", "");
+    p.method = j.value("method", 0);
+    p.client_area = j.value("client_area", true); p.capture_cursor = j.value("capture_cursor", true);
+    p.hide_border = j.value("hide_border", true); p.allow_transparency = j.value("allow_transparency", false);
+    return p;
+}
+static json game_props_to_json(const GameCaptureProps& p) {
+    json j;
+    j["mode"] = p.mode; j["target_exe"] = p.target_exe; j["target_class"] = p.target_class; j["target_title"] = p.target_title;
+    j["hotkey"] = p.hotkey;
+    j["capture_cursor"] = p.capture_cursor; j["client_area"] = p.client_area;
+    j["hide_border"] = p.hide_border; j["allow_transparency"] = p.allow_transparency; j["dxgi_fallback"] = p.dxgi_fallback;
+    return j;
+}
+static GameCaptureProps game_props_from_json(const json& j) {
+    GameCaptureProps p;
+    p.mode = j.value("mode", 0); p.target_exe = j.value("target_exe", ""); p.target_class = j.value("target_class", ""); p.target_title = j.value("target_title", "");
+    p.hotkey = j.value("hotkey", 0);
+    p.capture_cursor = j.value("capture_cursor", true); p.client_area = j.value("client_area", true);
+    p.hide_border = j.value("hide_border", true); p.allow_transparency = j.value("allow_transparency", false); p.dxgi_fallback = j.value("dxgi_fallback", true);
+    return p;
+}
+static json effect_to_json(const LayerEffect& e) {
+    json j;
+    j["id"] = e.instance_id;
+    const IEffectHandler* h = find_effect_handler(e.type);
+    j["type"] = h ? h->descriptor().id_str : "crop";
+    j["enabled"] = e.enabled;
+    if (h) h->serialize_params(e, j);
+    return j;
+}
+static LayerEffect effect_from_json(const json& j) {
+    LayerEffect e;
+    e.instance_id = j.value("id", (uint64_t)0);
+    std::string t = j.value("type", "crop");
+    const IEffectHandler* h = find_effect_handler_by_id(t);
+    e.type = h ? h->descriptor().type : EffectType::Crop;
+    e.enabled = j.value("enabled", true);
+    if (h) h->deserialize_params(e, j);
+    return e;
 }
 
 static void load_scene_comp(const json& sj, Scene& scene) {
@@ -212,6 +267,7 @@ static void load_layer(const json& lj, Scene& scene,
     auto l = std::make_shared<Layer>();
     l->name = lj.value("name", "layer");
     l->visible = lj.value("visible", true);
+    l->locked = lj.value("locked", false);
     l->is_3d = lj.value("is_3d", false);
     l->anchor_to_world = lj.value("anchor_to_world", false);
     l->init_3d = lj.value("init_3d", false);
@@ -231,6 +287,40 @@ static void load_layer(const json& lj, Scene& scene,
     l->is_browser = lj.value("is_browser", false);
     if (l->is_browser && lj.contains("browser") && lj["browser"].is_object())
         l->browser_props = browser_from_json(lj["browser"]);
+    l->is_window = lj.value("is_window", false);
+    if (l->is_window && lj.contains("window_props") && lj["window_props"].is_object())
+        l->window_props = window_props_from_json(lj["window_props"]);
+    l->is_game = lj.value("is_game", false);
+    if (l->is_game && lj.contains("game_props") && lj["game_props"].is_object())
+        l->game_props = game_props_from_json(lj["game_props"]);
+    l->opacity = lj.value("opacity", 1.0f);
+    // 效果栈反序列化 + 旧工程迁移（100% 兼容旧 .z2z）
+    if (lj.contains("effects") && lj["effects"].is_array()) {
+        for (auto& ej : lj["effects"]) l->effects.push_back(effect_from_json(ej));
+    } else {
+        float cl = lj.value("crop_left", 0.0f), cr = lj.value("crop_right", 0.0f);
+        float ct = lj.value("crop_top", 0.0f), cb = lj.value("crop_bottom", 0.0f);
+        if (cl > 0.0f || cr > 0.0f || ct > 0.0f || cb > 0.0f) {
+            int W = (int)(l->w > 0 ? l->w : 1), H = (int)(l->h > 0 ? l->h : 1);
+            CropEffectParams cp;
+            cp.left = (int)(cl * W + 0.5f); cp.right = (int)(cr * W + 0.5f);
+            cp.top = (int)(ct * H + 0.5f); cp.bottom = (int)(cb * H + 0.5f);
+            LayerEffect e; e.type = EffectType::Crop; e.enabled = true; e.crop = cp;
+            l->effects.push_back(e);
+        }
+        if (lj.contains("chroma_key") && lj["chroma_key"].is_object()) {
+            const json& ck = lj["chroma_key"];
+            if (ck.value("enabled", false)) {
+                LayerEffect e; e.type = EffectType::ChromaKey; e.enabled = true;
+                if (ck.contains("key_color") && ck["key_color"].is_array() && ck["key_color"].size() >= 3)
+                    for (int i = 0; i < 3; ++i) e.chroma_key.key_color[i] = ck["key_color"][i].get<float>();
+                e.chroma_key.similarity = ck.value("similarity", 0.40f);
+                e.chroma_key.smoothness = ck.value("smoothness", 0.08f);
+                e.chroma_key.spill = ck.value("spill", 0.10f);
+                l->effects.push_back(e);
+            }
+        }
+    }
     l->is_audio = lj.value("is_audio", false);
     l->audio_kind = (AudioCaptureKind)lj.value("audio_kind", 0);
     l->audio_device_id = lj.value("audio_device_id", "");
@@ -263,6 +353,14 @@ static void load_layer(const json& lj, Scene& scene,
         b->init(device, l->browser_props);
         b->name = lj.value("source_name", "Browser");
         l->source = b;
+    } else if (l->is_window) {
+        auto w = std::make_shared<WindowCaptureSource>();
+        w->init(device, nullptr, nullptr);
+        l->source = w;
+    } else if (l->is_game) {
+        auto g = std::make_shared<GameCaptureSource>();
+        g->init(device, nullptr);
+        l->source = g;
     } else if (!l->is_comp) {
         l->source = resolve_source(lj.value("source_file", ""), lj.value("source_name", ""),
                                    registry, source_list, textures, device, file_map);
@@ -302,12 +400,14 @@ std::string serialize_collection(SceneCollection& collection) {
         sj["camera"]["position"] = {scene.camera.position.x, scene.camera.position.y, scene.camera.position.z};
         sj["camera"]["target"]   = {scene.camera.target.x, scene.camera.target.y, scene.camera.target.z};
         sj["camera"]["fov"]      = scene.camera.fov_deg;
+        sj["camera"]["parent_id"] = scene.camera.parent_id;
 
         sj["layers"] = json::array();
         for (auto& l : scene.layers()) {
             json lj;
             lj["name"] = l->name;
             lj["visible"] = l->visible;
+            lj["locked"] = l->locked;
             lj["is_3d"] = l->is_3d;
             lj["anchor_to_world"] = l->anchor_to_world;
             lj["init_3d"] = l->init_3d;
@@ -329,6 +429,13 @@ std::string serialize_collection(SceneCollection& collection) {
             if (l->is_media) lj["media"] = media_to_json(l->media_props);
             lj["is_browser"] = l->is_browser;
             if (l->is_browser) lj["browser"] = browser_to_json(l->browser_props);
+            lj["is_window"] = l->is_window;
+            if (l->is_window) lj["window_props"] = window_props_to_json(l->window_props);
+            lj["is_game"] = l->is_game;
+            if (l->is_game) lj["game_props"] = game_props_to_json(l->game_props);
+            lj["opacity"] = l->opacity;
+            lj["effects"] = json::array();
+            for (auto& e : l->effects) lj["effects"].push_back(effect_to_json(e));
             lj["is_audio"] = l->is_audio;
             lj["audio_kind"] = (int)l->audio_kind;
             lj["audio_device_id"] = l->audio_device_id;
@@ -388,6 +495,10 @@ bool load_project(const wchar_t* path, SceneCollection& collection, SourceRegist
                         l->parent_id = (it != id_map.end()) ? it->second : 0;
                     }
                 }
+                if (scene.camera.parent_id != 0) {
+                    auto it = id_map.find(scene.camera.parent_id);
+                    scene.camera.parent_id = (it != id_map.end()) ? it->second : 0;
+                }
             }
             collection.scenes.push_back(std::move(scene));
         }
@@ -412,6 +523,10 @@ bool load_project(const wchar_t* path, SceneCollection& collection, SourceRegist
                     l->parent_id = (it != id_map.end()) ? it->second : 0;
                 }
             }
+            if (scene.camera.parent_id != 0) {
+                auto it = id_map.find(scene.camera.parent_id);
+                scene.camera.parent_id = (it != id_map.end()) ? it->second : 0;
+            }
         }
     }
     return true;
@@ -435,6 +550,7 @@ static void load_layer_match(const json& lj, Scene& scene,
     auto l = std::make_shared<Layer>();
     l->name = lj.value("name", "layer");
     l->visible = lj.value("visible", true);
+    l->locked = lj.value("locked", false);
     l->is_3d = lj.value("is_3d", false);
     l->anchor_to_world = lj.value("anchor_to_world", false);
     l->init_3d = lj.value("init_3d", false);
@@ -454,6 +570,40 @@ static void load_layer_match(const json& lj, Scene& scene,
     l->is_browser = lj.value("is_browser", false);
     if (l->is_browser && lj.contains("browser") && lj["browser"].is_object())
         l->browser_props = browser_from_json(lj["browser"]);
+    l->is_window = lj.value("is_window", false);
+    if (l->is_window && lj.contains("window_props") && lj["window_props"].is_object())
+        l->window_props = window_props_from_json(lj["window_props"]);
+    l->is_game = lj.value("is_game", false);
+    if (l->is_game && lj.contains("game_props") && lj["game_props"].is_object())
+        l->game_props = game_props_from_json(lj["game_props"]);
+    l->opacity = lj.value("opacity", 1.0f);
+    // 效果栈反序列化 + 旧工程迁移（100% 兼容旧 .z2z）
+    if (lj.contains("effects") && lj["effects"].is_array()) {
+        for (auto& ej : lj["effects"]) l->effects.push_back(effect_from_json(ej));
+    } else {
+        float cl = lj.value("crop_left", 0.0f), cr = lj.value("crop_right", 0.0f);
+        float ct = lj.value("crop_top", 0.0f), cb = lj.value("crop_bottom", 0.0f);
+        if (cl > 0.0f || cr > 0.0f || ct > 0.0f || cb > 0.0f) {
+            int W = (int)(l->w > 0 ? l->w : 1), H = (int)(l->h > 0 ? l->h : 1);
+            CropEffectParams cp;
+            cp.left = (int)(cl * W + 0.5f); cp.right = (int)(cr * W + 0.5f);
+            cp.top = (int)(ct * H + 0.5f); cp.bottom = (int)(cb * H + 0.5f);
+            LayerEffect e; e.type = EffectType::Crop; e.enabled = true; e.crop = cp;
+            l->effects.push_back(e);
+        }
+        if (lj.contains("chroma_key") && lj["chroma_key"].is_object()) {
+            const json& ck = lj["chroma_key"];
+            if (ck.value("enabled", false)) {
+                LayerEffect e; e.type = EffectType::ChromaKey; e.enabled = true;
+                if (ck.contains("key_color") && ck["key_color"].is_array() && ck["key_color"].size() >= 3)
+                    for (int i = 0; i < 3; ++i) e.chroma_key.key_color[i] = ck["key_color"][i].get<float>();
+                e.chroma_key.similarity = ck.value("similarity", 0.40f);
+                e.chroma_key.smoothness = ck.value("smoothness", 0.08f);
+                e.chroma_key.spill = ck.value("spill", 0.10f);
+                l->effects.push_back(e);
+            }
+        }
+    }
     l->is_audio = lj.value("is_audio", false);
     l->audio_kind = (AudioCaptureKind)lj.value("audio_kind", 0);
     l->audio_device_id = lj.value("audio_device_id", "");
@@ -486,6 +636,14 @@ static void load_layer_match(const json& lj, Scene& scene,
         b->init(device, l->browser_props);
         b->name = lj.value("source_name", "Browser");
         l->source = b;
+    } else if (l->is_window) {
+        auto w = std::make_shared<WindowCaptureSource>();
+        w->init(device, nullptr, nullptr);
+        l->source = w;
+    } else if (l->is_game) {
+        auto g = std::make_shared<GameCaptureSource>();
+        g->init(device, nullptr);
+        l->source = g;
     } else if (!l->is_comp) {
         l->source = match_source(lj.value("source_file", ""), lj.value("source_name", ""), source_list);
     }
@@ -523,6 +681,10 @@ bool deserialize_collection(const std::string& text, SceneCollection& collection
                         l->parent_id = (it != id_map.end()) ? it->second : 0;
                     }
                 }
+                if (scene.camera.parent_id != 0) {
+                    auto it = id_map.find(scene.camera.parent_id);
+                    scene.camera.parent_id = (it != id_map.end()) ? it->second : 0;
+                }
             }
             collection.scenes.push_back(std::move(scene));
         }
@@ -543,6 +705,10 @@ bool deserialize_collection(const std::string& text, SceneCollection& collection
                     auto it = id_map.find(l->parent_id);
                     l->parent_id = (it != id_map.end()) ? it->second : 0;
                 }
+            }
+            if (scene.camera.parent_id != 0) {
+                auto it = id_map.find(scene.camera.parent_id);
+                scene.camera.parent_id = (it != id_map.end()) ? it->second : 0;
             }
         }
     }

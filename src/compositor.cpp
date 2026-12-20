@@ -2,6 +2,8 @@
 #include "text_source.h"
 #include "media_source.h"
 #include "browser_source.h"
+#include "window_capture.h"
+#include "game_capture.h"
 #include <algorithm>
 #include <cstdint>
 #include <unordered_map>
@@ -36,6 +38,26 @@ static ID3D11Buffer* make_buffer(ID3D11Device* dev, const void* data, UINT bytes
     ID3D11Buffer* buf = nullptr;
     dev->CreateBuffer(&bd, &init, &buf);
     return buf;
+}
+
+// 从图层构建单 Pass 视觉滤镜参数（裁剪/色度键从效果栈换算，归一化含 >=1px 保护）
+static VisualParams make_visual_params(const std::shared_ptr<Layer>& l, bool y_flip) {
+    VisualParams p;
+    p.opacity = l->opacity < 0.0f ? 0.0f : (l->opacity > 1.0f ? 1.0f : l->opacity);
+    float cl, cr, ct, cb; l->crop_normalized(cl, cr, ct, cb);
+    p.crop_left = cl; p.crop_right = cr; p.crop_top = ct; p.crop_bottom = cb;
+    p.force_opaque = (l->is_window && !l->window_props.allow_transparency) ||
+                     (l->is_game && !l->game_props.allow_transparency);
+    // 源 Alpha 格式：image/text/solid/browser/media/comp 均已预乘；window/game 为直通（force_opaque）
+    p.source_premultiplied = !(l->is_window || l->is_game);
+    // 遍历效果栈，委托各 handler 写入视觉参数（apply_visual）
+    for (auto& fx : l->effects) {
+        if (!fx.enabled) continue;
+        const IEffectHandler* h = find_effect_handler(fx.type);
+        if (h) h->apply_visual(*l, fx, p);
+    }
+    p.y_flip = y_flip;
+    return p;
 }
 
 bool Compositor::init(ID3D11Device* dev) {
@@ -217,6 +239,14 @@ void Compositor::render_scene(ID3D11DeviceContext* ctx, ID3D11RenderTargetView* 
                 bs->apply_props(l->browser_props);
                 bs->present(ctx);
             }
+            else if (l->is_window) {
+                auto* ws = static_cast<WindowCaptureSource*>(l->source.get());
+                ws->apply_props(l->window_props);
+            }
+            else if (l->is_game) {
+                auto* gs = static_cast<GameCaptureSource*>(l->source.get());
+                gs->apply_props(l->game_props);
+            }
             Z2ZSource* s = l->source.get();
             if (src_srv.find(s) != src_srv.end()) continue;
             ID3D11ShaderResourceView* srv = nullptr;
@@ -232,7 +262,7 @@ void Compositor::render_scene(ID3D11DeviceContext* ctx, ID3D11RenderTargetView* 
 
     const float aspect = width / height;
     const XMMATRIX ortho = XMMatrixOrthographicOffCenterLH(0, width, height, 0, 0, 1);
-    const XMMATRIX view  = scene.camera.view();
+    const XMMATRIX view  = scene.camera.view_with_parent(&scene, z0);
     const XMMATRIX viewProj = view * scene.camera.proj(aspect);
 
     effect_.bind(ctx);
@@ -246,7 +276,7 @@ void Compositor::render_scene(ID3D11DeviceContext* ctx, ID3D11RenderTargetView* 
             ID3D11ShaderResourceView* srv = l->is_comp ? comp_srv[l->id] : src_srv[l->source.get()];
             if (!l->visible || !srv) continue;
             ctx->IASetVertexBuffers(0, 1, &vb2d_, &stride, &offset);
-            effect_.apply(ctx, ortho, l->screen_matrix_with_parent(&scene), srv);
+            effect_.apply(ctx, ortho, l->screen_matrix_with_parent(&scene), srv, make_visual_params(l, false));
             ctx->DrawIndexed(6, 0, 0);
 
         } else { // Group3D：is_3d 与 anchor_to_world 混合，按几何中心深度排序
@@ -263,7 +293,7 @@ void Compositor::render_scene(ID3D11DeviceContext* ctx, ID3D11RenderTargetView* 
                 ID3D11ShaderResourceView* srv = l->is_comp ? comp_srv[l->id] : src_srv[l->source.get()];
                 if (!l->visible || !srv) continue;
                 XMMATRIX world = l->world_matrix_with_parent(&scene, z0);
-                effect_.apply(ctx, viewProj, world, srv);
+                effect_.apply(ctx, viewProj, world, srv, make_visual_params(l, true));
                 ctx->DrawIndexed(6, 0, 0);
             }
         }

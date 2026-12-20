@@ -17,6 +17,7 @@
 #include "settings.h"
 #include "i18n.h"
 #include "project.h"
+#include "effects/effect_interface.h"
 #include "audio.h"
 #include "version.h"
 #include "updater.h"
@@ -156,6 +157,7 @@ int main() {
     AppSettings settings;
     load_settings(settings, settings_path().c_str());
     i18n_load(settings.language);
+    register_builtin_effects();   // 显式注册内置效果（幂等）
     SetWindowTextW(hwnd, wide_from_utf8(app_window_title()).c_str());
     SetWindowDisplayAffinity(hwnd, settings.hide_from_capture ? WDA_EXCLUDEFROMCAPTURE : WDA_NONE);
 
@@ -261,8 +263,8 @@ int main() {
 
     // 异步检查更新（后台线程，静默容错）
     std::shared_ptr<UpdateInfo> update_info = std::make_shared<UpdateInfo>();
-    if (settings.check_updates) {
-        check_for_updates_async(update_info, kAppVersion, settings.ignored_update_version);
+    if (settings.auto_check_updates) {
+        check_for_updates_async(update_info, kAppVersion, settings.ignored_update_version, false);
     } else {
         update_info->checked = true;
     }
