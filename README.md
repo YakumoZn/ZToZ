@@ -1,10 +1,12 @@
 # ZToZ (Z2z)
 
 简体中文 | [English](README_en.md)
+[![LINUX DO](https://img.shields.io/badge/LINUX%20DO-linux.do-blue)](https://linux.do)
 
 一个主打轻量化的 Windows 实时 2D/3D 合成与录屏工具。
 
-用纯 Win32 + D3D11 + Dear ImGui 写成，主程序本体零外部 DLL 依赖，不内置 Qt、CEF 这类重型框架（压缩包仅 ~1 MB；浏览器源采用独立子进程按需安装）。核心想法很简单：在像 OBS 一样轻量录屏的同时，直接把 After Effects 那套 **3D 图层、空对象与摄像机父子级**、**可扩展效果栈** 和 **3D 空间音频** 搬进实时合成里。
+用纯 Win32 + D3D11 + Dear ImGui 写成，主程序本体零外部 DLL 依赖，不内置 Qt，CEF 这类重型框架（压缩包仅 ~1 MB；浏览器源采用独立子进程按需安装）。
+在像 OBS 一样轻量录屏的同时，直接把 After Effects 那套 **3D 图层、空对象与摄像机父子级**、**可扩展效果栈** 和 **3D 空间音频** 搬进实时合成里。
 
 ![ZToZ Preview](https://i.ibb.co/SXgH5kgT/Z2z-p2.png)
 
