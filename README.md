@@ -1,7 +1,8 @@
 # ZToZ (Z2z)
 
-简体中文 | [English](README_en.md)
 [![LINUX DO](https://img.shields.io/badge/LINUX%20DO-linux.do-blue)](https://linux.do)
+
+简体中文 | [English](README_en.md)
 
 一个主打轻量化的 Windows 实时 2D/3D 合成与录屏工具。
 
