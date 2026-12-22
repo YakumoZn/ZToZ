@@ -5,6 +5,11 @@ namespace z2z {
 // 前向声明（各效果文件实现）
 const IEffectHandler* crop_effect_handler();
 const IEffectHandler* chroma_key_effect_handler();
+const IEffectHandler* audio_gain_effect_handler();
+const IEffectHandler* audio_gate_effect_handler();
+const IEffectHandler* audio_compressor_effect_handler();
+const IEffectHandler* color_correction_effect_handler();
+const IEffectHandler* rounded_rect_effect_handler();
 
 namespace {
 std::vector<const IEffectHandler*>& registry() {
@@ -19,6 +24,11 @@ void register_builtin_effects() {
     done = true;
     registry().push_back(crop_effect_handler());
     registry().push_back(chroma_key_effect_handler());
+    registry().push_back(audio_gain_effect_handler());
+    registry().push_back(audio_gate_effect_handler());
+    registry().push_back(audio_compressor_effect_handler());
+    registry().push_back(color_correction_effect_handler());
+    registry().push_back(rounded_rect_effect_handler());
 }
 
 const IEffectHandler* find_effect_handler(EffectType type) {

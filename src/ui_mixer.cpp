@@ -14,6 +14,10 @@ void build_mixer_panel(UIState& st, Scene& scene, CompositionCommandQueue& queue
             produces = ms && ms->have_audio();
         } else if (l->is_browser) {
             produces = l->browser_props.control_audio;
+        } else if (l->is_window) {
+            produces = l->window_props.capture_audio;
+        } else if (l->is_game) {
+            produces = l->game_props.capture_audio;
         }
         if (!produces) continue;
         any = true;
@@ -69,6 +73,23 @@ void build_mixer_panel(UIState& st, Scene& scene, CompositionCommandQueue& queue
             if (ImGui::Checkbox(tr("audio.muted"), &muted)) {
                 CompositionCommand c; c.type = CompositionCommand::Type::SetBrowser; c.layer = l->id;
                 c.browser_props = l->browser_props; c.browser_props.muted = muted;
+                queue.push(c);
+            }
+        } else if (l->is_window || l->is_game) {
+            float vol = l->audio_volume * 100.0f;
+            if (ImGui::SliderFloat("##vol", &vol, 0.0f, 200.0f, "%.0f%%")) {
+                CompositionCommand c; c.type = CompositionCommand::Type::SetAudio; c.layer = l->id;
+                c.audio_kind = l->audio_kind; c.audio_device_id = l->audio_device_id;
+                c.audio_volume = vol / 100.0f; c.audio_muted = l->audio_muted;
+                c.audio_ref_dist = l->audio_ref_dist; c.audio_max_dist = l->audio_max_dist;
+                queue.push(c);
+            }
+            bool muted = l->audio_muted;
+            if (ImGui::Checkbox(tr("audio.muted"), &muted)) {
+                CompositionCommand c; c.type = CompositionCommand::Type::SetAudio; c.layer = l->id;
+                c.audio_kind = l->audio_kind; c.audio_device_id = l->audio_device_id;
+                c.audio_volume = l->audio_volume; c.audio_muted = muted;
+                c.audio_ref_dist = l->audio_ref_dist; c.audio_max_dist = l->audio_max_dist;
                 queue.push(c);
             }
         }

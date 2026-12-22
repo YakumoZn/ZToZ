@@ -61,7 +61,6 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     if (m == WM_DESTROY) { g_running = false; PostQuitMessage(0); return 0; }
-    if (m == WM_KEYDOWN && w == VK_ESCAPE) { g_running = false; PostQuitMessage(0); return 0; }
     if (m == WM_SIZE) {
         UINT cw = LOWORD(l), ch = HIWORD(l);
         if (g_dev && g_swap && g_rtv && cw > 0 && ch > 0) {
@@ -298,6 +297,15 @@ int main() {
         ui_build(ui_state, collection, queue, source_list, sources, all_textures, recorder, scene_srv, scene_tex, eff_w, eff_h, eff_fps, settings, history, mixer, update_info);
 
         queue.drain_into(collection, sources, (float)canvas_w, (float)canvas_h, &history, ui_state.ui_gesture_active, dev);
+
+        // 新建图层自动选中（add_layer 置顶后读 last_added）
+        if (Scene* s = collection.active()) {
+            if (s->last_added()) {
+                ui_state.selected = s->last_added();
+                ui_state.camera_selected = false;
+                s->clear_last_added();
+            }
+        }
 
         // 每帧精确结算一次媒体/浏览器源活动状态：收集活动场景及其可见嵌套合成中的所有可见源
         std::unordered_set<MediaSource*> visible_media;

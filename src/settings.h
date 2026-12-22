@@ -25,6 +25,7 @@ struct AppSettings {
 
     // 输出
     std::string recording_dir;        // UTF-8；空 = 默认系统“视频”(Videos) 目录
+    std::string ffmpeg_path;          // 自定义 ffmpeg.exe 路径（空 = 自动查找）
     std::string encoder = "libx264";  // libx264 / h264_nvenc / h264_amf / h264_qsv
     std::string rate_control = "CRF"; // CRF / CBR
     int crf = 20;

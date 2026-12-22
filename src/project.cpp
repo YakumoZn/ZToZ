@@ -91,6 +91,7 @@ static json window_props_to_json(const WindowCaptureProps& p) {
     j["method"] = p.method;
     j["client_area"] = p.client_area; j["capture_cursor"] = p.capture_cursor;
     j["hide_border"] = p.hide_border; j["allow_transparency"] = p.allow_transparency;
+    j["capture_audio"] = p.capture_audio;
     return j;
 }
 static WindowCaptureProps window_props_from_json(const json& j) {
@@ -99,6 +100,7 @@ static WindowCaptureProps window_props_from_json(const json& j) {
     p.method = j.value("method", 0);
     p.client_area = j.value("client_area", true); p.capture_cursor = j.value("capture_cursor", true);
     p.hide_border = j.value("hide_border", true); p.allow_transparency = j.value("allow_transparency", false);
+    p.capture_audio = j.value("capture_audio", false);
     return p;
 }
 static json game_props_to_json(const GameCaptureProps& p) {
@@ -107,6 +109,7 @@ static json game_props_to_json(const GameCaptureProps& p) {
     j["hotkey"] = p.hotkey;
     j["capture_cursor"] = p.capture_cursor; j["client_area"] = p.client_area;
     j["hide_border"] = p.hide_border; j["allow_transparency"] = p.allow_transparency; j["dxgi_fallback"] = p.dxgi_fallback;
+    j["capture_audio"] = p.capture_audio;
     return j;
 }
 static GameCaptureProps game_props_from_json(const json& j) {
@@ -115,6 +118,7 @@ static GameCaptureProps game_props_from_json(const json& j) {
     p.hotkey = j.value("hotkey", 0);
     p.capture_cursor = j.value("capture_cursor", true); p.client_area = j.value("client_area", true);
     p.hide_border = j.value("hide_border", true); p.allow_transparency = j.value("allow_transparency", false); p.dxgi_fallback = j.value("dxgi_fallback", true);
+    p.capture_audio = j.value("capture_audio", false);
     return p;
 }
 static json effect_to_json(const LayerEffect& e) {

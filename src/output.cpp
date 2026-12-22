@@ -1,5 +1,6 @@
 #include "output.h"
 #include "audio.h"
+#include "ffmpeg_installer.h"
 #include <cstring>
 #include <cmath>
 #include <filesystem>
@@ -28,10 +29,10 @@ bool FfmpegPipeOutput::start(const wchar_t* path, UINT width, UINT height, int f
                              const AppSettings& settings) {
     stop();
 
-    std::wstring ffmpeg_path;
-    if (!find_ffmpeg(ffmpeg_path)) {
+    std::wstring ffmpeg_path = resolve_ffmpeg_path(settings.ffmpeg_path);
+    if (ffmpeg_path.empty()) {
         last_error_ = "ffmpeg.exe not found";
-        std::printf("[output] ffmpeg.exe not found (install ffmpeg and add to PATH)\n");
+        std::printf("[output] ffmpeg.exe not found (install ffmpeg or set path)\n");
         return false;
     }
 

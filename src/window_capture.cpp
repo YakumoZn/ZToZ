@@ -1,21 +1,35 @@
 #include "window_capture.h"
 #include "settings.h"
+#include <dwmapi.h>
 #include <cstring>
 #include <cstdio>
 
 #pragma comment(lib, "gdi32.lib")
+#pragma comment(lib, "dwmapi.lib")
 
 namespace z2z {
 
 namespace {
-struct EnumCtx { HWND exclude; std::vector<WindowInfo>* list; };
+struct EnumCtx { HWND exclude; bool include_minimized; std::vector<WindowInfo>* list; };
 BOOL CALLBACK enum_proc(HWND hwnd, LPARAM lp) {
     EnumCtx* c = (EnumCtx*)lp;
     if (hwnd == c->exclude) return TRUE;
     if (!IsWindowVisible(hwnd)) return TRUE;
-    if (IsIconic(hwnd)) return TRUE;
+    // 过滤自身进程（杜绝 z2z_render.exe 出现在列表）
+    DWORD pid = 0; GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == GetCurrentProcessId()) return TRUE;
+    bool iconic = IsIconic(hwnd) != 0;
+    if (iconic && !c->include_minimized) return TRUE;
     LONG ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
     if (ex & WS_EX_TOOLWINDOW) return TRUE;
+    wchar_t cls[64] = {};
+    GetClassNameW(hwnd, cls, 64);
+    if (!_wcsicmp(cls, L"Progman") || !_wcsicmp(cls, L"WorkerW") || !_wcsicmp(cls, L"Shell_TrayWnd")) return TRUE;
+    // 隐身 UWP 壳窗（如 TextInputHost.exe）：仅非最小化时检查 CLOAKED
+    if (!iconic) {
+        DWORD cloaked = 0;
+        if (DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked)) == S_OK && cloaked) return TRUE;
+    }
     wchar_t title[256] = {};
     GetWindowTextW(hwnd, title, 256);
     if (title[0] == 0) return TRUE;
@@ -67,9 +81,9 @@ BOOL CALLBACK match_proc(HWND hwnd, LPARAM lp) {
 }
 } // namespace
 
-std::vector<WindowInfo> enum_visible_windows(HWND exclude_hwnd) {
+std::vector<WindowInfo> enum_visible_windows(HWND exclude_hwnd, bool include_minimized) {
     std::vector<WindowInfo> list;
-    EnumCtx c{exclude_hwnd, &list};
+    EnumCtx c{exclude_hwnd, include_minimized, &list};
     EnumWindows(enum_proc, (LPARAM)&c);
     return list;
 }

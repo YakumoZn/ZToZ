@@ -1,5 +1,5 @@
 #pragma once
-// 效果业务接口（路线 B 第 2/3 轮：Effect Handler Interface）。
+// 效果业务接口（路线 B 第 2/3 轮 + v0.3.1 音频效果器）。
 // 效果数据结构 + IEffectHandler 抽象 + 显式注册表接口。主干代码禁止 switch(EffectType)。
 #include <cstdint>
 #include <string>
@@ -13,7 +13,7 @@ struct Layer;         // 前置声明（scene.h）
 struct VisualParams;  // 前置声明（effect.h）
 
 // ---- 效果数据结构 ----
-enum class EffectType { Crop, ChromaKey };
+enum class EffectType { Crop, ChromaKey, AudioGain, AudioGate, AudioCompressor, ColorCorrection, RoundedRect };
 
 enum EffectTargetFlags : uint32_t {
     TargetVisual = 1u << 0,
@@ -34,6 +34,47 @@ struct ChromaKeyEffectParams {
     float spill = 0.10f;
 };
 
+// 音频增益参数（dB）
+struct GainEffectParams {
+    float gain_db = 0.0f;       // -30 ~ +30
+    bool soft_limiter = true;   // 软限幅防削波
+};
+
+// 噪声门限参数（对标 OBS）
+struct GateEffectParams {
+    float close_threshold_db = -32.0f;
+    float open_threshold_db = -26.0f;   // 保证 open >= close
+    float attack_ms = 25.0f;
+    float hold_ms = 200.0f;
+    float release_ms = 150.0f;
+};
+
+// 压缩器参数（对标 OBS）
+struct CompressorEffectParams {
+    float threshold_db = -18.0f;
+    float ratio = 4.0f;         // 1 ~ 32
+    float attack_ms = 6.0f;
+    float release_ms = 60.0f;
+    float output_gain_db = 0.0f;
+};
+
+// 色彩校正参数（对标 OBS）
+struct ColorCorrectionEffectParams {
+    float gamma = 1.0f;         // 0.10 ~ 3.00
+    float contrast = 0.0f;      // -1.0 ~ 1.0
+    float brightness = 0.0f;    // -1.0 ~ 1.0
+    float saturation = 0.0f;    // -1.0 ~ 1.0
+    float hue_shift = 0.0f;     // -180 ~ 180 度
+};
+
+// 圆角与描边参数
+struct RoundedRectEffectParams {
+    float radius_px = 24.0f;        // 0 ~ 512
+    float feather_px = 1.0f;        // 0 ~ 64
+    float border_width_px = 0.0f;   // 0 ~ 64，0 关闭描边
+    float border_color[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+};
+
 // 单个效果实例
 struct LayerEffect {
     uint64_t instance_id = 0;
@@ -41,6 +82,20 @@ struct LayerEffect {
     bool enabled = true;
     CropEffectParams crop;
     ChromaKeyEffectParams chroma_key;
+    GainEffectParams gain;
+    GateEffectParams gate;
+    CompressorEffectParams compressor;
+    ColorCorrectionEffectParams color_correction;
+    RoundedRectEffectParams rounded_rect;
+};
+
+// 音频 DSP 内部运行状态（按 instance_id 存放在音频引擎侧；音频线程独占，严禁在 LayerEffect 上修改）
+struct AudioEffectDspState {
+    bool  gate_open = false;
+    int   gate_hold_frames = 0;
+    float gate_env_db = -80.0f;    // 噪声门增益包络（起始关闭）
+    float comp_env_db = 0.0f;      // 压缩器增益衰减包络（起始无衰减）
+    float limiter_env = 0.0f;
 };
 
 // 效果描述符
@@ -79,6 +134,10 @@ struct IEffectHandler {
     // 像素裁剪 → 归一化（参数序：cl, ct, cr, cb = 左, 上, 右, 下；保底 >=1px）
     virtual void apply_crop(const Layer& layer, const LayerEffect& fx,
                             float& cl, float& ct, float& cr, float& cb) const {}
+
+    // 音频 DSP：对交错立体声 float 原地处理（禁止 heap 分配 / 锁 / ImGui；state 由音频引擎按 instance_id 提供）
+    virtual void process_audio(const LayerEffect& fx, float* interleaved_stereo,
+                               int frame_count, int sample_rate, AudioEffectDspState& state) const {}
 
     virtual void draw_ui(EffectUiContext& ctx, const Layer& layer, const LayerEffect& fx) const = 0;
 };

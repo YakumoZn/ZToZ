@@ -22,6 +22,11 @@ add_executable(z2z_render
     src/effects/effect_registry.cpp
     src/effects/effect_crop.cpp
     src/effects/effect_chroma_key.cpp
+    src/effects/effect_audio_gain.cpp
+    src/effects/effect_audio_gate.cpp
+    src/effects/effect_audio_compressor.cpp
+    src/effects/effect_color_correction.cpp
+    src/effects/effect_rounded_rect.cpp
     src/image.cpp
     src/project.cpp
     src/output.cpp
@@ -36,6 +41,7 @@ add_executable(z2z_render
     src/media_source.cpp
     src/browser_source.cpp
     src/browser_installer.cpp
+    src/ffmpeg_installer.cpp
     src/z2z.rc
     ${IMGUI_DIR}/imgui.cpp
     ${IMGUI_DIR}/imgui_draw.cpp

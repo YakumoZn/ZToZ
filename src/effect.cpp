@@ -17,22 +17,23 @@ cbuffer PerObject : register(b0) {
     int SourcePremultiplied;
     int YFlip;
     float Opacity;
-    float3 _pad;
-    float4 KeyColor;      // rgb
-    float4 ChromaParams;  // similarity, smoothness, spill, _pad
-    float4 CropUV;        // cl, ct, cr, cb
+    int ColorEnabled;
+    int RoundedEnabled;
+    float _pad0;
+    float4 KeyColor;
+    float4 ChromaParams;
+    float4 CropUV;
+    float4 ColorCorrection;
+    float4 ColorParams2;
+    float4 RoundedParams;
+    float4 BorderColor;
+    float4 RectSize;
 }
 Texture2D    image : register(t0);
 SamplerState imageSampler : register(s0);
 
-struct VSIn {
-    float3 pos : POSITION;
-    float2 uv  : TEXCOORD0;
-};
-struct VSOut {
-    float4 pos : SV_POSITION;
-    float2 uv  : TEXCOORD0;
-};
+struct VSIn { float3 pos : POSITION; float2 uv : TEXCOORD0; };
+struct VSOut { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
 
 float3 RGBToYCbCr(float3 rgb) {
     float y  = dot(rgb, float3(0.2126, 0.7152, 0.0722));
@@ -40,10 +41,17 @@ float3 RGBToYCbCr(float3 rgb) {
     float cr = dot(rgb, float3(0.5, -0.454153, -0.045847)) + 0.5;
     return float3(y, cb, cr);
 }
+float3 apply_hue(float3 c, float ang) {
+    float co = cos(ang), si = sin(ang);
+    float3x3 m = float3x3(
+        0.299 + 0.701*co + 0.168*si, 0.587 - 0.587*co + 0.330*si, 0.114 - 0.114*co - 0.497*si,
+        0.299 - 0.299*co - 0.328*si, 0.587 + 0.413*co + 0.035*si, 0.114 - 0.114*co + 0.292*si,
+        0.299 - 0.300*co + 1.250*si, 0.587 - 0.588*co - 1.050*si, 0.114 + 0.886*co - 0.203*si);
+    return mul(m, c);
+}
 
 VSOut VSMain(VSIn v) {
     VSOut o;
-    // 原地裁剪：收缩局部矩形 + UV 同步重映射，未裁区像素纹丝不动
     float2 p;
     p.x = lerp(CropUV.x - 0.5, 0.5 - CropUV.z, v.uv.x);
     if (YFlip != 0) p.y = lerp(0.5 - CropUV.y, CropUV.w - 0.5, v.uv.y);
@@ -57,32 +65,54 @@ VSOut VSMain(VSIn v) {
 float4 PSMain(VSOut i) : SV_TARGET {
     float4 color = image.Sample(imageSampler, i.uv);
 
-    // 0) 源已预乘且未 force_opaque：先还原直通色（供 YCbCr 抠像与正确衰减，避免二次预乘发黑）
     if (SourcePremultiplied != 0 && ForceOpaque == 0)
         color.rgb /= max(color.a, 1e-5);
-
-    // 1) force_opaque（必须在抠像之前，否则 WGC 强制不透明会覆盖抠像）
     if (ForceOpaque != 0) color.a = 1.0;
 
-    // 2) 色度键抠像（YCbCr，BT.709）
     if (ChromaEnabled != 0) {
         float3 ycbcr = RGBToYCbCr(color.rgb);
         float3 kcbcr = RGBToYCbCr(KeyColor.rgb);
         float dist = length(ycbcr.yz - kcbcr.yz);
         float base_mask = saturate((dist - ChromaParams.x) / max(ChromaParams.y, 1e-4));
         color.a *= base_mask;
-        // 溢色抑制：靠近 key 去绿（向灰度混合），远离 key 保留原色
         float spill_val = pow(saturate((dist - ChromaParams.x) / max(ChromaParams.z, 1e-4)), 1.5);
         float luma = dot(color.rgb, float3(0.299, 0.587, 0.114));
         color.rgb = lerp(luma.xxx, color.rgb, spill_val);
     }
 
-    // 3) 不透明度
+    if (ColorEnabled != 0) {
+        float g = clamp(ColorCorrection.x, 0.1, 3.0);
+        color.rgb = pow(max(color.rgb, 0.0), 1.0 / g);
+        float ct = ColorCorrection.y;
+        color.rgb = (color.rgb - 0.5) * (1.0 + ct) + 0.5;
+        color.rgb += ColorCorrection.z;
+        float sat = ColorCorrection.w;
+        float luma = dot(color.rgb, float3(0.299, 0.587, 0.114));
+        color.rgb = lerp(luma.xxx, color.rgb, 1.0 + sat);
+        color.rgb = apply_hue(color.rgb, radians(ColorParams2.x));
+        color.rgb = clamp(color.rgb, 0.0, 1.0);
+    }
+
+    if (RoundedEnabled != 0) {
+        float rw = max(RectSize.x, 1.0), rh = max(RectSize.y, 1.0);
+        float radius = min(RoundedParams.x, min(rw, rh) * 0.5);
+        float feather = max(RoundedParams.y, 0.0);
+        float border = max(RoundedParams.z, 0.0);
+        float2 p = i.uv * float2(rw, rh);
+        float2 half = float2(rw, rh) * 0.5;
+        float2 q = abs(p - half) - (half - radius);
+        float dist = length(max(q, 0.0)) - radius + min(max(q.x, q.y), 0.0);
+        float mask = 1.0 - smoothstep(-feather, feather, dist);
+        if (border > 0.0) {
+            float inner = 1.0 - smoothstep(-feather, feather, dist - border);
+            float band = mask * (1.0 - inner);
+            color.rgb = lerp(color.rgb, BorderColor.rgb, band * BorderColor.a);
+        }
+        color.a *= mask;
+    }
+
     color.a *= saturate(Opacity);
-
-    // 4) 统一预乘输出（BlendState = ONE, INV_SRC_ALPHA）
     color.rgb *= color.a;
-
     return color;
 }
 )";
@@ -96,10 +126,17 @@ struct alignas(16) PerObjectCB {
     int SourcePremultiplied;          // 4
     int YFlip;                        // 4
     float Opacity;                    // 4
-    float pad[3];                     // 12
+    int ColorEnabled;                 // 4
+    int RoundedEnabled;               // 4
+    float pad0;                       // 4
     DirectX::XMFLOAT4 KeyColor;       // 16
     DirectX::XMFLOAT4 ChromaParams;   // 16
     DirectX::XMFLOAT4 CropUV;         // 16
+    DirectX::XMFLOAT4 ColorCorrection;// 16
+    DirectX::XMFLOAT4 ColorParams2;   // 16
+    DirectX::XMFLOAT4 RoundedParams;  // 16
+    DirectX::XMFLOAT4 BorderColor;    // 16
+    DirectX::XMFLOAT4 RectSize;       // 16
 };
 static_assert(sizeof(PerObjectCB) % 16 == 0, "PerObjectCB must be 16-byte aligned");
 
@@ -171,7 +208,7 @@ void Effect::bind(ID3D11DeviceContext* ctx) {
     ctx->VSSetShader(vs_, nullptr, 0);
     ctx->PSSetShader(ps_, nullptr, 0);
     ctx->VSSetConstantBuffers(0, 1, &cb_);
-    ctx->PSSetConstantBuffers(0, 1, &cb_);   // PS 也读 PerObject（Opacity/Chroma/ForceOpaque）
+    ctx->PSSetConstantBuffers(0, 1, &cb_);
     ctx->PSSetSamplers(0, 1, &sampler_);
 }
 
@@ -188,9 +225,16 @@ void Effect::apply(ID3D11DeviceContext* ctx,
     cb.SourcePremultiplied = p.source_premultiplied ? 1 : 0;
     cb.YFlip = p.y_flip ? 1 : 0;
     cb.Opacity = p.opacity;
+    cb.ColorEnabled = p.color_enabled ? 1 : 0;
+    cb.RoundedEnabled = p.rounded_enabled ? 1 : 0;
     cb.KeyColor = DirectX::XMFLOAT4(p.key_color[0], p.key_color[1], p.key_color[2], 0.0f);
     cb.ChromaParams = DirectX::XMFLOAT4(p.similarity, p.smoothness, p.spill, 0.0f);
     cb.CropUV = DirectX::XMFLOAT4(p.crop_left, p.crop_top, p.crop_right, p.crop_bottom);
+    cb.ColorCorrection = DirectX::XMFLOAT4(p.gamma, p.contrast, p.brightness, p.saturation);
+    cb.ColorParams2 = DirectX::XMFLOAT4(p.hue_shift, 0.0f, 0.0f, 0.0f);
+    cb.RoundedParams = DirectX::XMFLOAT4(p.radius_px, p.feather_px, p.border_width_px, 0.0f);
+    cb.BorderColor = DirectX::XMFLOAT4(p.border_color[0], p.border_color[1], p.border_color[2], p.border_color[3]);
+    cb.RectSize = DirectX::XMFLOAT4(p.rect_size[0], p.rect_size[1], 0.0f, 0.0f);
     ctx->UpdateSubresource(cb_, 0, nullptr, &cb, 0, 0);
     ctx->PSSetShaderResources(0, 1, &srv);
 }

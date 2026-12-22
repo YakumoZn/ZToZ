@@ -35,6 +35,8 @@ public:
 
     // 最近一次 AcquireSync 的 HRESULT（诊断用，合成线程读取）
     HRESULT last_acquire_hr() const { return last_hr_; }
+    // 是否有消费端仍在读某个槽（重建共享纹理前必须等待其归零，防 srvB 使用中被 Release）
+    bool any_reading() const { return reading_mask_.load(std::memory_order_acquire) != 0; }
 
     // —— 生产者（采集线程，设备 A）——
     SharedFrameSlot* acquire_for_write() {
@@ -51,6 +53,8 @@ public:
 
     // —— 消费者（CompositionThread，设备 B）——
     // 短超时 + 回退上一帧；都失败则 Timeout（调用方跳过该源），绝不阻塞。
+    // 每槽位读者引用计数：同帧第 2..N 个读者命中同一槽位时绝不重复 AcquireSync，
+    // 直接复用同一 slot 并 refcount++，保证桌面采集 + 游戏兜底多图层同帧稳定渲染。
     SyncResult begin_read(SharedFrameSlot*& out) {
         int i = ready_idx_.load(std::memory_order_acquire);
         if (i < 0) return SyncResult::Timeout;          // 尚无已发布帧
@@ -60,18 +64,28 @@ public:
         return SyncResult::Timeout;
     }
     void end_read(SharedFrameSlot* slot) {
-        slot->mutexB->ReleaseSync(kKey);
         uint32_t i = (uint32_t)(slot - slots.data());
-        reading_mask_.fetch_and(~(1u << i), std::memory_order_acq_rel);
+        if (slot_readers_[i] > 0) {
+            if (--slot_readers_[i] == 0) {
+                slot->mutexB->ReleaseSync(kKey);
+                reading_mask_.fetch_and(~(1u << i), std::memory_order_acq_rel);
+            }
+        }
     }
 
 private:
     bool try_read(uint32_t i, SharedFrameSlot*& out) {
         if (!slots[i].mutexB) return false;
+        if (slot_readers_[i] > 0) {   // 本帧已有读者持有该槽：复用，绝不重复 AcquireSync
+            slot_readers_[i]++;
+            out = &slots[i];
+            return true;
+        }
         HRESULT hr = slots[i].mutexB->AcquireSync(kKey, kReadTimeoutMs);
         last_hr_ = hr;
         if (hr != S_OK) return false;
         reading_mask_.fetch_or(1u << i, std::memory_order_acq_rel);
+        slot_readers_[i] = 1;
         last_ready_ = (int)i;
         out = &slots[i];
         return true;
@@ -79,6 +93,7 @@ private:
 
     std::atomic<int> ready_idx_{-1};         // -1 = 尚无帧
     std::atomic<uint32_t> reading_mask_{0};
+    std::array<int, 3> slot_readers_{0, 0, 0};   // 每槽位读者引用计数（仅合成线程访问）
     int last_ready_ = -1;
     HRESULT last_hr_ = S_OK;
 };

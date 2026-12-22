@@ -46,6 +46,25 @@ struct UIState {
     bool show_rec_error = false;
     std::string rec_error_msg;
 
+    // FFmpeg 缺失拦截弹窗
+    bool show_ffmpeg_modal = false;
+    bool ffmpeg_modal_just_started = false;   // 用于自动开始下载
+
+    // 统一新建图层弹窗（##CreateLayerModal）
+    int create_layer_type = -1;          // 0=Null 1=Solid 2=Text 3=Media 4=Browser 5=Display 6=Window 7=Game 8=AudioDesktop 9=AudioMic 10=AudioProcess 11=Comp 12=Image
+    bool create_modal_open_pending = false;  // 延迟打开标志（避免在 BeginPopup 内 OpenPopup）
+    bool process_audio_popup_pending = false;  // 应用程序音频弹窗延迟打开标志
+    std::string pending_create_name;           // 二级流程（窗口/媒体）保留的名称
+    bool pending_create_visible = true;        // 二级流程保留的可见性
+    char create_layer_name[128] = {};
+    bool create_layer_visible = true;
+    std::string create_pre_exe, create_pre_cls, create_pre_title;
+    int create_pre_audio_kind = 0;
+    std::string create_pre_audio_dev;
+    SceneId create_pre_nested = 0;
+    SourceId create_pre_source = 0;      // 复用已有图片/桌面源
+    std::string create_pre_image_path;   // 新建本地图片路径
+
     // 合成设置 / 新建场景弹窗（统一）
     bool show_comp_modal = false;
     int comp_edit_scene = -1;            // -1 = 新建；>=0 = 编辑该下标

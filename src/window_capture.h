@@ -14,8 +14,8 @@ struct WindowInfo {
     std::wstring title;
 };
 
-// 枚举当前可见的顶层窗口（过滤空标题/不可见/最小化/工具窗口/排除窗口）
-std::vector<WindowInfo> enum_visible_windows(HWND exclude_hwnd);
+// 枚举当前可见的顶层窗口（过滤空标题/不可见/最小化/工具窗口/自身/隐身 UWP/排除窗口）
+std::vector<WindowInfo> enum_visible_windows(HWND exclude_hwnd, bool include_minimized = false);
 
 // 按 exe/class/title 匹配目标窗口（重连用）；返回 0 = 未找到
 HWND find_window_by_match(const std::string& exe_name, const std::string& window_class,
@@ -32,6 +32,7 @@ public:
     HRESULT begin_read(ID3D11ShaderResourceView*& srv) override;
     void end_read() override {}
     std::string status() const { return status_; }    // "WGC" / "GDI" / "reconnecting..."
+    DWORD target_pid() const { DWORD pid = 0; if (hwnd_) GetWindowThreadProcessId(hwnd_, &pid); return pid; }
 
 private:
     bool capture_gdi();

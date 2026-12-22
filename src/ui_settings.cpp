@@ -1,6 +1,7 @@
 #include "ui_internal.h"
 #include "version.h"
 #include "output.h"
+#include "ffmpeg_installer.h"
 #include <shellapi.h>
 
 namespace z2z {
@@ -170,6 +171,39 @@ void build_settings_modal(UIState& st, AppSettings& settings, Recorder& recorder
                     int eidx = 0;
                     for (int i = 0; i < 4; ++i) if (settings.encoder == encoders[i]) { eidx = i; break; }
                     if (ImGui::Combo("##enc", &eidx, encoders, 4)) settings.encoder = encoders[eidx];
+
+                    // FFmpeg 状态与操作区
+                    prop_cell(tr("ffmpeg.title"));
+                    std::wstring ff = resolve_ffmpeg_path(settings.ffmpeg_path);
+                    if (ff.empty()) ImGui::TextColored(ImVec4(1, 0.4f, 0.3f, 1), "%s", tr("ffmpeg.not_found"));
+                    else ImGui::TextWrapped("%s", utf8_from_wide(ff).c_str());
+
+                    prop_cell(tr("ffmpeg.download"));
+                    FfmpegInstallState fs = ffmpeg_install_state();
+                    if (fs.status == 1 || fs.status == 2) {
+                        float frac = (fs.total > 0) ? (float)fs.downloaded / (float)fs.total : 0.0f;
+                        ImGui::ProgressBar(frac, ImVec2(-1, 0));
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton(tr("ffmpeg.cancel"))) cancel_ffmpeg_install();
+                    } else if (ImGui::Button(tr("ffmpeg.download"))) {
+                        start_ffmpeg_install();
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::Button(tr("ffmpeg.browse"))) {
+                        wchar_t buf[MAX_PATH] = {};
+                        OPENFILENAMEW ofn{}; ofn.lStructSize = sizeof(ofn); ofn.hwndOwner = g_hwnd;
+                        ofn.lpstrFile = buf; ofn.nMaxFile = MAX_PATH;
+                        ofn.lpstrFilter = L"ffmpeg.exe\0ffmpeg.exe\0\0";
+                        ofn.Flags = OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
+                        if (GetOpenFileNameW(&ofn)) { settings.ffmpeg_path = utf8_from_wide(buf); }
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::Button(tr("ffmpeg.open_page")))
+                        ShellExecuteW(nullptr, L"open", L"https://www.gyan.dev/ffmpeg/builds/", nullptr, nullptr, SW_SHOW);
+                    if (!settings.ffmpeg_path.empty()) {
+                        ImGui::SameLine();
+                        if (ImGui::Button(tr("ffmpeg.clear"))) settings.ffmpeg_path.clear();
+                    }
 
                     prop_cell(tr("settings.rate_control"));
                     const char* rc[] = {"CRF", "CBR"};

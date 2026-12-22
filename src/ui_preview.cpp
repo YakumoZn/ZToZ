@@ -187,7 +187,7 @@ static Layer* pick_audio(Scene& scene, float cx, float cy, const SceneCamera& ca
 
 // 2D 拖动吸附：返回吸附后的 x/y，并记录本帧参考线（画布坐标）
 static void snap_2d(Scene& scene, LayerId self_id, float& x, float& y, float w, float h, float cw, float ch) {
-    const float TH = 8.0f;
+    const float TH = 4.0f;   // 2D 吸附阈值（原 8.0f 减半）
     std::vector<float> vlines = {0.0f, cw * 0.5f, cw};
     std::vector<float> hlines = {0.0f, ch * 0.5f, ch};
     for (auto& o : scene.layers()) {
@@ -322,12 +322,12 @@ void build_preview_panel(UIState& st, Scene& scene, CompositionCommandQueue& que
             }
         }
 
-        // 右键轨道 + 滚轮缩放（编辑摄像机局部位姿）
+        // 右键轨道 + 滚轮缩放（仅选中主摄像机时启用）
         bool changed = false;
         XMFLOAT3 pos = scene.camera.position;
         XMFLOAT3 tgt = scene.camera.target;
         ImVec2 rd = ImGui::GetMouseDragDelta(ImGuiMouseButton_Right);
-        if (hovering && (rd.x != 0.0f || rd.y != 0.0f)) {
+        if (hovering && st.camera_selected && (rd.x != 0.0f || rd.y != 0.0f)) {
             ImGui::ResetMouseDragDelta(ImGuiMouseButton_Right);
             XMVECTOR o = XMLoadFloat3(&pos) - XMLoadFloat3(&tgt);
             float dist = XMVectorGetX(XMVector3Length(o));
@@ -338,7 +338,7 @@ void build_preview_panel(UIState& st, Scene& scene, CompositionCommandQueue& que
             changed = true;
         }
         float wheel = ImGui::GetIO().MouseWheel;
-        if (hovering && wheel != 0.0f) {
+        if (hovering && st.camera_selected && wheel != 0.0f) {
             XMVECTOR o = XMLoadFloat3(&pos) - XMLoadFloat3(&tgt);
             float dist = XMVectorGetX(XMVector3Length(o));
             float nd = dist * (1.0f - wheel * 0.1f);
@@ -353,7 +353,15 @@ void build_preview_panel(UIState& st, Scene& scene, CompositionCommandQueue& que
             c.cam_pos = pos; c.cam_tgt = tgt; c.fov = scene.camera.fov_deg;
             queue.push(c);
         }
-        g_cam_drag = hovering && ImGui::IsMouseDragging(ImGuiMouseButton_Right);
+        g_cam_drag = hovering && st.camera_selected && ImGui::IsMouseDragging(ImGuiMouseButton_Right);
+
+        // 摄像机操控激活提示（淡色叠加）
+        if (st.camera_selected) {
+            ImVec2 wp = ImGui::GetWindowPos();
+            ImVec2 p(wp.x + 12.0f, wp.y + 12.0f);
+            ImGui::GetWindowDrawList()->AddText(p, IM_COL32(200, 200, 200, 160),
+                                                tr("cam.controls_hint"));
+        }
     }
     ImGui::End();
 }

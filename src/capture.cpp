@@ -1,9 +1,41 @@
 #include "capture.h"
 #include <cstdio>
+#include <mutex>
+#include <map>
 
 namespace z2z {
 
 static constexpr DWORD kAcquireTimeoutMs = 16;   // 采集轮询超时（静态画面复用上一帧）
+
+// ---- 同进程共享 DXGI 采集池 ----
+static HMONITOR normalize_monitor(HMONITOR monitor) {
+    if (monitor) return monitor;
+    POINT p{0, 0};
+    return MonitorFromPoint(p, MONITOR_DEFAULTTOPRIMARY);
+}
+static std::mutex g_dxgi_pool_mutex;
+static std::map<HMONITOR, std::weak_ptr<DxgiDesktopCapture>> g_dxgi_pool;
+
+std::shared_ptr<DxgiDesktopCapture> acquire_shared_dxgi_capture(ID3D11Device* consumer_dev, HMONITOR monitor) {
+    HMONITOR key = normalize_monitor(monitor);
+    std::lock_guard<std::mutex> lk(g_dxgi_pool_mutex);
+    auto it = g_dxgi_pool.find(key);
+    if (it != g_dxgi_pool.end()) {
+        if (auto sp = it->second.lock()) return sp;   // 复用同显示器实例，绝不再建 DuplicateOutput
+        g_dxgi_pool.erase(it);
+    }
+    std::shared_ptr<DxgiDesktopCapture> sp(
+        new DxgiDesktopCapture(),
+        [key](DxgiDesktopCapture* p) {
+            p->shutdown();
+            delete p;
+            std::lock_guard<std::mutex> lk2(g_dxgi_pool_mutex);
+            g_dxgi_pool.erase(key);
+        });
+    sp->init(consumer_dev, key);
+    g_dxgi_pool[key] = sp;
+    return sp;
+}
 
 bool DxgiDesktopCapture::init(ID3D11Device* consumerDevice) {
     consumer_dev_ = consumerDevice;
@@ -31,6 +63,7 @@ void DxgiDesktopCapture::shutdown() {
 }
 
 void DxgiDesktopCapture::capture_loop() {
+    int consecutive_fail = 0;
     while (running_) {
         if (!dup_) {
             if (!create_duplication()) {
@@ -47,21 +80,39 @@ void DxgiDesktopCapture::capture_loop() {
         if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
             // 画面静止：复用上一帧（已发布槽仍有效），不重拷贝
             active_ = true;
+            consecutive_fail = 0;
             continue;
         }
         if (hr == DXGI_ERROR_ACCESS_LOST) {
-            // 桌面切换/分辨率变化/全屏独占：安全降级，重建 duplication
             std::printf("[capture] ACCESS_LOST, rebuilding duplication\n");
+            last_error_ = hr;
             release_duplication();
             active_ = false;
+            Sleep(200);
+            continue;
+        }
+        if (hr == DXGI_ERROR_ACCESS_DENIED || hr == DXGI_ERROR_UNSUPPORTED || hr == E_ACCESSDENIED) {
+            last_error_ = hr;
+            release_duplication();
+            active_ = false;
+            Sleep(200);
             continue;
         }
         if (FAILED(hr)) {
             std::printf("[capture] AcquireNextFrame failed hr=0x%08X\n", (unsigned)hr);
+            last_error_ = hr;
             if (res) res->Release();
-            Sleep(100);
+            if (++consecutive_fail > 5) {   // 连续失败超 5 次：主动重建 duplication，绝不卡在旧帧
+                std::printf("[capture] >5 consecutive failures, rebuilding duplication\n");
+                release_duplication();
+                consecutive_fail = 0;
+                Sleep(200);
+            } else {
+                Sleep(100);
+            }
             continue;
         }
+        consecutive_fail = 0;
 
         // 元数据空帧（仅光标等更新，LastPresentTime==0）：跳过不拷贝
         if (fi.LastPresentTime.QuadPart == 0) {
@@ -161,6 +212,7 @@ bool DxgiDesktopCapture::create_duplication() {
     output1->Release();
     if (FAILED(hr)) {
         std::printf("[capture] DuplicateOutput failed hr=0x%08X (busy/session/exclusive?)\n", (unsigned)hr);
+        last_error_ = hr;
         dup_ = nullptr;
         adapter->Release();
         return false;
@@ -178,6 +230,9 @@ void DxgiDesktopCapture::release_duplication() {
 bool DxgiDesktopCapture::ensure_shared_textures(UINT w, UINT h, DXGI_FORMAT format) {
     // 尺寸/格式不变且已创建 → 复用
     if (swap_.slots[0].texA && width_ == w && height_ == h && format_ == format) return true;
+    // 等待消费端释放所有在读槽（防 srvB 使用期间被 Release 导致卡死/崩溃）；500ms 超时则本帧跳过
+    for (int i = 0; i < 500 && swap_.any_reading(); ++i) Sleep(1);
+    if (swap_.any_reading()) return false;   // 超时保护：绝不无限空转
     release_shared_textures();
 
     for (size_t s = 0; s < swap_.slots.size(); ++s) {

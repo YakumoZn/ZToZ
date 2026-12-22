@@ -17,50 +17,120 @@ void prop_cell(const char* label) {
     ImGui::SetNextItemWidth(-FLT_MIN);
 }
 
+struct TargetWinMeta { std::string exe, cls, title; DWORD pid = 0; };
+static std::vector<TargetWinMeta> s_target_cache;
+static bool s_target_dirty = true;
+
+static std::vector<TargetWinMeta> enum_target_windows() {
+    std::vector<TargetWinMeta> out;
+    for (auto& w : enum_visible_windows(g_hwnd, true)) {
+        TargetWinMeta m; m.title = to_utf8(w.title);
+        if (IsIconic(w.hwnd)) m.title += " (最小化)";
+        wchar_t cls[128] = {}; GetClassNameW(w.hwnd, cls, 128); m.cls = to_utf8(cls);
+        GetWindowThreadProcessId(w.hwnd, &m.pid);
+        if (m.pid) {
+            HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, m.pid);
+            if (h) { wchar_t path[MAX_PATH] = {}; DWORD n = MAX_PATH;
+                if (QueryFullProcessImageNameW(h, 0, path, &n)) {
+                    std::wstring p(path); size_t s = p.find_last_of(L"\\/");
+                    m.exe = to_utf8(s == std::wstring::npos ? p : p.substr(s + 1));
+                }
+                CloseHandle(h);
+            }
+        }
+        out.push_back(std::move(m));
+    }
+    return out;
+}
+
+// OBS 同款目标窗口下拉选择器 + 旁置刷新按钮
+static bool target_window_combo(std::string& exe, std::string& cls, std::string& title) {
+    std::string preview = exe.empty() ? "" : ("[" + exe + "] " + title);
+    if (preview.empty() && !title.empty()) preview = title;
+    bool changed = false;
+    if (ImGui::SmallButton(tr("window.refresh"))) { s_target_cache = enum_target_windows(); s_target_dirty = false; }
+    ImGui::SameLine();
+    if (ImGui::BeginCombo(tr("window.target"), preview.empty() ? tr("window.select_target") : preview.c_str())) {
+        if (s_target_dirty) { s_target_cache = enum_target_windows(); s_target_dirty = false; }
+        for (auto& w : s_target_cache) {
+            std::string item = "[" + w.exe + "] " + w.title;
+            if (ImGui::Selectable(item.c_str(), false)) {
+                exe = w.exe; cls = w.cls; title = w.title; changed = true;
+            }
+        }
+        ImGui::EndCombo();
+    }
+    return changed;
+}
+
 static void build_audio_panel(UIState& st, Layer* l, Scene& scene, CompositionCommandQueue& queue,
                               AudioMixer& mixer, int canvas_w, int canvas_h) {
     // 采集类型
-    const char* kinds[] = {tr("audio.loopback"), tr("audio.microphone")};
-    int kidx = (l->audio_kind == AudioCaptureKind::Microphone) ? 1 : 0;
-    if (ImGui::Combo(tr("audio.kind"), &kidx, kinds, 2)) {
+    const char* kinds[] = {tr("audio.loopback"), tr("audio.microphone"), tr("audio.process_loopback")};
+    int kidx = (l->audio_kind == AudioCaptureKind::Microphone) ? 1 :
+               (l->audio_kind == AudioCaptureKind::ProcessLoopback) ? 2 : 0;
+    if (ImGui::Combo(tr("audio.kind"), &kidx, kinds, 3)) {
         CompositionCommand c; c.type = CompositionCommand::Type::SetAudio; c.layer = l->id;
-        c.audio_kind = (kidx == 0) ? AudioCaptureKind::DesktopLoopback : AudioCaptureKind::Microphone;
+        c.audio_kind = (kidx == 0) ? AudioCaptureKind::DesktopLoopback :
+                       (kidx == 1) ? AudioCaptureKind::Microphone : AudioCaptureKind::ProcessLoopback;
         c.audio_device_id = ""; c.audio_volume = l->audio_volume; c.audio_muted = l->audio_muted;
         c.audio_ref_dist = l->audio_ref_dist; c.audio_max_dist = l->audio_max_dist;
         queue.push(c);
-        st.audio_devices_stale = true;   // 类型切换 → 缓存失效
+        st.audio_devices_stale = true;
     }
 
-    // 设备选择（缓存列表，仅打开下拉时刷新；预览显示友好名称）
-    bool loopback = (l->audio_kind == AudioCaptureKind::DesktopLoopback);
-    std::string preview = l->audio_device_id.empty() ? tr("audio.default_device") : l->audio_device_id;
-    if (!st.audio_devices_stale && st.audio_devices_kind == l->audio_kind) {
-        for (auto& d : st.audio_devices)
-            if (d.id == l->audio_device_id) { preview = d.name; break; }
-    }
-    if (ImGui::BeginCombo(tr("audio.device"), preview.c_str())) {
-        if (st.audio_devices_stale || st.audio_devices_kind != l->audio_kind) {
-            st.audio_devices = enum_audio_devices(loopback);
-            st.audio_devices_kind = l->audio_kind;
-            st.audio_devices_stale = false;
+    if (l->audio_kind == AudioCaptureKind::ProcessLoopback) {
+        // 目标进程/窗口下拉（按 [exe] 标题 (PID)），允许重选
+        std::string preview = l->audio_device_id;   // 存 PID 字符串
+        if (ImGui::SmallButton(tr("window.refresh"))) { s_target_cache = enum_target_windows(); s_target_dirty = false; }
+        ImGui::SameLine();
+        if (ImGui::BeginCombo(tr("audio.process_target"), preview.c_str())) {
+            if (s_target_dirty) { s_target_cache = enum_target_windows(); s_target_dirty = false; }
+            for (auto& w : s_target_cache) {
+                std::string item = "[" + w.exe + "] " + w.title + " (" + std::to_string(w.pid) + ")";
+                std::string pidstr = std::to_string(w.pid);
+                if (ImGui::Selectable(item.c_str(), l->audio_device_id == pidstr)) {
+                    CompositionCommand c; c.type = CompositionCommand::Type::SetAudio; c.layer = l->id;
+                    c.audio_kind = l->audio_kind; c.audio_device_id = pidstr;
+                    c.audio_volume = l->audio_volume; c.audio_muted = l->audio_muted;
+                    c.audio_ref_dist = l->audio_ref_dist; c.audio_max_dist = l->audio_max_dist;
+                    queue.push(c);
+                }
+            }
+            ImGui::EndCombo();
         }
-        if (ImGui::Selectable(tr("audio.default_device"), l->audio_device_id.empty())) {
-            CompositionCommand c; c.type = CompositionCommand::Type::SetAudio; c.layer = l->id;
-            c.audio_kind = l->audio_kind; c.audio_device_id = "";
-            c.audio_volume = l->audio_volume; c.audio_muted = l->audio_muted;
-            c.audio_ref_dist = l->audio_ref_dist; c.audio_max_dist = l->audio_max_dist;
-            queue.push(c);
+    } else {
+        // 设备选择（缓存列表，仅打开下拉时刷新；预览显示友好名称）
+        bool loopback = (l->audio_kind == AudioCaptureKind::DesktopLoopback);
+        std::string preview = l->audio_device_id.empty() ? tr("audio.default_device") : l->audio_device_id;
+        if (!st.audio_devices_stale && st.audio_devices_kind == l->audio_kind) {
+            for (auto& d : st.audio_devices)
+                if (d.id == l->audio_device_id) { preview = d.name; break; }
         }
-        for (auto& d : st.audio_devices) {
-            if (ImGui::Selectable(d.name.c_str(), l->audio_device_id == d.id)) {
+        if (ImGui::BeginCombo(tr("audio.device"), preview.c_str())) {
+            if (st.audio_devices_stale || st.audio_devices_kind != l->audio_kind) {
+                st.audio_devices = enum_audio_devices(loopback);
+                st.audio_devices_kind = l->audio_kind;
+                st.audio_devices_stale = false;
+            }
+            if (ImGui::Selectable(tr("audio.default_device"), l->audio_device_id.empty())) {
                 CompositionCommand c; c.type = CompositionCommand::Type::SetAudio; c.layer = l->id;
-                c.audio_kind = l->audio_kind; c.audio_device_id = d.id;
+                c.audio_kind = l->audio_kind; c.audio_device_id = "";
                 c.audio_volume = l->audio_volume; c.audio_muted = l->audio_muted;
                 c.audio_ref_dist = l->audio_ref_dist; c.audio_max_dist = l->audio_max_dist;
                 queue.push(c);
             }
+            for (auto& d : st.audio_devices) {
+                if (ImGui::Selectable(d.name.c_str(), l->audio_device_id == d.id)) {
+                    CompositionCommand c; c.type = CompositionCommand::Type::SetAudio; c.layer = l->id;
+                    c.audio_kind = l->audio_kind; c.audio_device_id = d.id;
+                    c.audio_volume = l->audio_volume; c.audio_muted = l->audio_muted;
+                    c.audio_ref_dist = l->audio_ref_dist; c.audio_max_dist = l->audio_max_dist;
+                    queue.push(c);
+                }
+            }
+            ImGui::EndCombo();
         }
-        ImGui::EndCombo();
     }
 
     // 音量 0%–200%
@@ -349,6 +419,8 @@ static void build_window_panel(Layer* l, CompositionCommandQueue& queue) {
     WindowCaptureProps p = l->window_props;
     bool changed = false;
 
+    changed |= target_window_combo(p.exe_name, p.window_class, p.title);
+
     const char* methods[] = {tr("window.method_auto"), tr("window.method_wgc"), tr("window.method_gdi")};
     if (ImGui::Combo(tr("window.method"), &p.method, methods, 3)) changed = true;
 
@@ -356,6 +428,7 @@ static void build_window_panel(Layer* l, CompositionCommandQueue& queue) {
     changed |= ImGui::Checkbox(tr("window.capture_cursor"), &p.capture_cursor);
     changed |= ImGui::Checkbox(tr("window.hide_border"), &p.hide_border);
     changed |= ImGui::Checkbox(tr("window.allow_transparency"), &p.allow_transparency);
+    changed |= ImGui::Checkbox(tr("capture.audio"), &p.capture_audio);
 
     if (changed) {
         CompositionCommand c; c.type = CompositionCommand::Type::SetWindowCapture;
@@ -374,13 +447,7 @@ static void build_game_panel(Layer* l, CompositionCommandQueue& queue) {
     if (ImGui::Combo(tr("game.mode"), &p.mode, modes, 3)) changed = true;
 
     if (p.mode == 1) {
-        char buf[256];
-        snprintf(buf, sizeof(buf), "%s", p.target_exe.c_str());
-        if (ImGui::InputText(tr("game.target_exe"), buf, sizeof(buf))) { p.target_exe = buf; changed = true; }
-        snprintf(buf, sizeof(buf), "%s", p.target_class.c_str());
-        if (ImGui::InputText(tr("game.target_class"), buf, sizeof(buf))) { p.target_class = buf; changed = true; }
-        snprintf(buf, sizeof(buf), "%s", p.target_title.c_str());
-        if (ImGui::InputText(tr("game.target_title"), buf, sizeof(buf))) { p.target_title = buf; changed = true; }
+        changed |= target_window_combo(p.target_exe, p.target_class, p.target_title);
     }
     if (p.mode == 2) {
         const char* hotkeys[] = {"F9", "F10", "F11", "F12", "Ctrl+Shift+G"};
@@ -392,6 +459,7 @@ static void build_game_panel(Layer* l, CompositionCommandQueue& queue) {
     changed |= ImGui::Checkbox(tr("game.hide_border"), &p.hide_border);
     changed |= ImGui::Checkbox(tr("game.allow_transparency"), &p.allow_transparency);
     changed |= ImGui::Checkbox(tr("game.dxgi_fallback"), &p.dxgi_fallback);
+    changed |= ImGui::Checkbox(tr("capture.audio"), &p.capture_audio);
 
     if (changed) {
         CompositionCommand c; c.type = CompositionCommand::Type::SetGameCapture;
@@ -413,6 +481,19 @@ static bool search_match(const char* keywords, const char* query) {
     return k.find(q) != std::string::npos;
 }
 
+// 效果与图层不兼容时的原因 i18n key
+static const char* incompatible_reason(const IEffectHandler* h, const Layer* l) {
+    uint32_t flags = h->descriptor().target_flags;
+    bool visual = (flags & TargetVisual) != 0;
+    bool audio = (flags & TargetAudio) != 0;
+    if (visual && !l->has_visual()) return "effect.reason_visual";
+    if (audio && !l->has_audio()) {
+        if (l->is_window || l->is_game) return "effect.reason_capture_audio";
+        return "effect.reason_audio";
+    }
+    return "effect.reason_visual";
+}
+
 static void build_effect_stack(UIState& st, Layer* l, CompositionCommandQueue& queue) {
     EffectUiContext ctx;
     ctx.prop_cell = [](const char* label) { prop_cell(label); };
@@ -420,6 +501,8 @@ static void build_effect_stack(UIState& st, Layer* l, CompositionCommandQueue& q
         CompositionCommand c; c.type = CompositionCommand::Type::UpdateLayerEffect;
         c.layer = l->id; c.effect_instance = fx.instance_id; c.effect_enabled = fx.enabled;
         c.crop_params = fx.crop; c.chroma_key_params = fx.chroma_key;
+        c.gain_params = fx.gain; c.gate_params = fx.gate; c.compressor_params = fx.compressor;
+        c.color_correction_params = fx.color_correction; c.rounded_rect_params = fx.rounded_rect;
         queue.push(c);
     };
     ctx.start_eyedropper = [&](const LayerEffect& fx) {
@@ -509,9 +592,18 @@ static void build_effect_stack(UIState& st, Layer* l, CompositionCommandQueue& q
         if (s_effect_focus) { ImGui::SetKeyboardFocusHere(); s_effect_focus = false; }
         ImGui::InputText("##search", s_effect_search, sizeof(s_effect_search));
         for (const IEffectHandler* h : all_effect_handlers()) {
-            if (!h->supports_layer(*l)) continue;
             const EffectDescriptor& d = h->descriptor();
             if (!search_match(d.search_keywords, s_effect_search)) continue;
+            bool searching = (s_effect_search[0] != 0);
+            if (!h->supports_layer(*l)) {
+                if (!searching) continue;   // 默认浏览：隐藏不兼容效果
+                // 搜索命中不兼容效果：置灰 + 明确原因
+                ImGui::BeginDisabled();
+                ImGui::MenuItem(tr(d.name_key), nullptr, false, false);
+                ImGui::EndDisabled();
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr(incompatible_reason(h, l)));
+                continue;
+            }
             std::string reason;
             if (!h->can_attach(*l, &reason)) {
                 ImGui::BeginDisabled();
@@ -749,8 +841,8 @@ void build_properties_panel(UIState& st, Scene& scene, SceneCollection& collecti
         }
     }
 
-    // ---- 可扩展效果栈（仅视觉图层；Null/纯音频不显示）----
-    if (!l->is_null && !l->is_audio) build_effect_stack(st, l.get(), queue);
+    // ---- 可扩展效果栈（视觉/音频图层开放；仅 Null 图层不显示）----
+    if (l->has_visual() || l->has_audio()) build_effect_stack(st, l.get(), queue);
 
     ImGui::End();
 }

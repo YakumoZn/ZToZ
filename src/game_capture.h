@@ -19,6 +19,7 @@ public:
     HRESULT begin_read(ID3D11ShaderResourceView*& srv) override;
     void end_read() override;
     std::string status() const { return status_; }     // "WGC" / "DXGI 兜底" / "等待全屏游戏..."
+    DWORD target_pid() const { DWORD pid = 0; if (target_) GetWindowThreadProcessId(target_, &pid); return pid; }
 
 private:
     HWND pick_target();
@@ -33,7 +34,7 @@ private:
     GameCaptureProps props_;
 
     WgcCapture wgc_;
-    DxgiDesktopCapture dxgi_;
+    std::shared_ptr<DxgiDesktopCapture> dxgi_shared_;   // 共享池句柄（绝不直接 shutdown）
     SharedFrameSlot* dxgi_slot_ = nullptr;
 
     HWND target_ = nullptr;
@@ -43,7 +44,10 @@ private:
 
     std::chrono::steady_clock::time_point last_frame_{};
     std::chrono::steady_clock::time_point last_poll_{};
+    std::chrono::steady_clock::time_point dxgi_start_{};
     bool hotkey_prev_ = false;
+    bool was_iconic_ = false;
+    HMONITOR dxgi_monitor_ = nullptr;   // 当前 DXGI 兜底绑定的显示器（跨屏移动检测）
     std::string status_ = "waiting";
 };
 

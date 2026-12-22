@@ -3,8 +3,11 @@
 #include "settings.h"
 #include "media_source.h"
 #include "browser_source.h"
+#include "window_capture.h"
+#include "game_capture.h"
 #include <functiondiscoverykeys_devpkey.h>
 #include <propvarutil.h>
+#include <audioclientactivationparams.h>
 #include <cmath>
 #include <algorithm>
 #include <cstdio>
@@ -180,6 +183,162 @@ void WasapiAudioCapture::read(float* dst, size_t frames) {
     for (size_t i = got; i < need; ++i) dst[i] = 0.0f;
 }
 
+// ---- ProcessLoopbackCapture ----
+
+// 激活完成回调：聚合自由线程封送器（Free-Threaded Marshaler）实现跨公寓敏捷（IAgileObject 语义）
+struct ProcessLoopbackActivationHandler : IActivateAudioInterfaceCompletionHandler {
+    ProcessLoopbackActivationHandler() { CoCreateFreeThreadedMarshaler(this, &marshaler_); }
+    ~ProcessLoopbackActivationHandler() { if (marshaler_) marshaler_->Release(); }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || riid == __uuidof(IActivateAudioInterfaceCompletionHandler) ||
+            riid == __uuidof(IAgileObject)) {
+            *ppv = static_cast<IActivateAudioInterfaceCompletionHandler*>(this);
+            AddRef(); return S_OK;
+        }
+        if (marshaler_) return marshaler_->QueryInterface(riid, ppv);
+        *ppv = nullptr; return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return (ULONG)InterlockedIncrement(&ref_); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG r = (ULONG)InterlockedDecrement(&ref_);
+        if (r == 0) delete this;
+        return r;
+    }
+    HRESULT STDMETHODCALLTYPE ActivateCompleted(IActivateAudioInterfaceAsyncOperation* op) override {
+        HRESULT hr = S_OK, hrAct = S_OK;
+        IUnknown* unk = nullptr;
+        if (op) {
+            hr = op->GetActivateResult(&hrAct, &unk);
+            if (SUCCEEDED(hr) && SUCCEEDED(hrAct) && unk) {
+                unk->QueryInterface(__uuidof(IAudioClient), (void**)&client);
+                unk->Release();
+            }
+        }
+        done.store(true);
+        return S_OK;
+    }
+
+    LONG ref_ = 1;
+    IUnknown* marshaler_ = nullptr;
+    IAudioClient* client = nullptr;
+    std::atomic<bool> done{false};
+};
+
+bool ProcessLoopbackCapture::init(DWORD pid) {
+    shutdown();
+    pid_ = pid;
+    failed_ = false;
+    ring_.resize(kRingFloats);
+    head_ = count_ = 0;
+    running_ = true;
+    thread_ = std::thread(&ProcessLoopbackCapture::loop, this);
+    return true;
+}
+
+void ProcessLoopbackCapture::shutdown() {
+    running_ = false;
+    if (thread_.joinable()) thread_.join();
+    if (client_) { client_->Stop(); }
+    if (cap_) { cap_->Release(); cap_ = nullptr; }
+    if (client_) { client_->Release(); client_ = nullptr; }
+}
+
+void ProcessLoopbackCapture::loop() {
+    HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+
+    AUDIOCLIENT_ACTIVATION_PARAMS params{};
+    params.ActivationType = AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK;
+    params.ProcessLoopbackParams.TargetProcessId = pid_;
+    params.ProcessLoopbackParams.ProcessLoopbackMode = PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE;
+
+    PROPVARIANT activateParams{};
+    activateParams.vt = VT_BLOB;
+    activateParams.blob.cbSize = sizeof(params);
+    activateParams.blob.pBlobData = (BYTE*)&params;
+
+    auto* handler = new ProcessLoopbackActivationHandler();   // ref=1（我方持有）
+    IActivateAudioInterfaceAsyncOperation* asyncOp = nullptr;
+    hr = ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, __uuidof(IAudioClient),
+                                     &activateParams, handler, &asyncOp);
+    if (FAILED(hr)) {
+        std::printf("[audio] ProcessLoopback ActivateAudioInterfaceAsync failed 0x%08X\n", (unsigned)hr);
+        handler->Release();
+        failed_ = true; running_ = false; CoUninitialize(); return;
+    }
+
+    // 等待异步激活完成（后台线程内，最多 5s，绝不阻塞 UI/渲染线程）
+    for (int i = 0; i < 100 && running_ && !handler->done.load(); ++i) Sleep(50);
+    if (!handler->done.load() || !handler->client) {
+        std::printf("[audio] ProcessLoopback activation timeout/unsupported\n");
+        handler->Release();
+        if (asyncOp) asyncOp->Release();
+        failed_ = true; running_ = false; CoUninitialize(); return;
+    }
+    if (asyncOp) asyncOp->Release();
+    client_ = handler->client;
+    handler->Release();   // 释放我方引用（client 已取走）
+
+    // 严禁 GetMixFormat（Process Loopback 返回 E_NOTIMPL）：直接构造目标格式
+    WAVEFORMATEXTENSIBLE wf = make_wave_format();
+    DWORD flags = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+    hr = client_->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 100000, 0, &wf.Format, nullptr);
+    if (FAILED(hr)) {
+        std::printf("[audio] ProcessLoopback Initialize failed 0x%08X\n", (unsigned)hr);
+        client_->Release(); client_ = nullptr; failed_ = true; running_ = false; CoUninitialize(); return;
+    }
+    if (FAILED(client_->GetService(__uuidof(IAudioCaptureClient), (void**)&cap_))) {
+        client_->Release(); client_ = nullptr; failed_ = true; running_ = false; CoUninitialize(); return;
+    }
+    client_->Start();
+
+    while (running_) {
+        UINT32 packet_frames = 0;
+        while (SUCCEEDED(cap_->GetNextPacketSize(&packet_frames)) && packet_frames > 0) {
+            BYTE* data = nullptr;
+            UINT32 frames = 0;
+            DWORD f = 0;
+            HRESULT h2 = cap_->GetBuffer(&data, &frames, &f, nullptr, nullptr);
+            if (SUCCEEDED(h2) && data && frames > 0) {
+                {
+                    std::lock_guard<std::mutex> lk(mtx_);
+                    size_t cap = ring_.size();
+                    const float* srcf = (const float*)data;
+                    size_t n = (size_t)frames * 2;
+                    if (f & AUDCLNT_BUFFERFLAGS_SILENT) {
+                        for (size_t i = 0; i < n; ++i) {
+                            size_t w = (head_ + count_) % cap;
+                            ring_[w] = 0.0f;
+                            if (count_ < cap) count_++; else head_ = (head_ + 1) % cap;
+                        }
+                    } else {
+                        for (size_t i = 0; i < n; ++i) {
+                            size_t w = (head_ + count_) % cap;
+                            ring_[w] = srcf[i];
+                            if (count_ < cap) count_++; else head_ = (head_ + 1) % cap;
+                        }
+                    }
+                }
+                cap_->ReleaseBuffer(frames);
+            } else break;
+        }
+        Sleep(1);
+    }
+    CoUninitialize();
+}
+
+void ProcessLoopbackCapture::read(float* dst, size_t frames) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    size_t need = frames * 2;
+    size_t got = need < count_ ? need : count_;
+    size_t cap = ring_.size();
+    for (size_t i = 0; i < got; ++i) dst[i] = ring_[(head_ + i) % cap];
+    head_ = (head_ + got) % cap;
+    count_ -= got;
+    for (size_t i = got; i < need; ++i) dst[i] = 0.0f;
+}
+
 // ---- AudioMixer ----
 
 WasapiAudioCapture* AudioMixer::capture_for(AudioCaptureKind kind, const std::string& device_id) {
@@ -191,6 +350,27 @@ WasapiAudioCapture* AudioMixer::capture_for(AudioCaptureKind kind, const std::st
     auto* raw = cap.get();
     captures_.emplace(key, std::move(cap));
     return raw;
+}
+
+ProcessLoopbackCapture* AudioMixer::process_capture_for(DWORD pid) {
+    auto it = process_captures_.find(pid);
+    if (it != process_captures_.end()) return it->second.get();
+    auto cap = std::make_unique<ProcessLoopbackCapture>();
+    cap->init(pid);   // 异步激活，失败也不崩溃
+    auto* raw = cap.get();
+    process_captures_.emplace(pid, std::move(cap));
+    return raw;
+}
+
+void AudioMixer::process_layer_effects(const Layer* l, float* interleaved, size_t frames) {
+    // 音频线程：按效果栈顺序串行执行（无锁、无 heap 分配、无 ImGui）
+    for (auto& fx : l->effects) {
+        if (!fx.enabled) continue;
+        const IEffectHandler* h = find_effect_handler(fx.type);
+        if (!h) continue;
+        auto& st = dsp_states_[fx.instance_id];
+        h->process_audio(fx, interleaved, (int)frames, 48000, st);
+    }
 }
 
 void AudioMixer::mix(const Scene* scene, const SceneCollection* collection,
@@ -253,10 +433,11 @@ void AudioMixer::mix_into(const Scene* scene, const SceneCollection* collection,
                 ms->read_audio(src.data(), frames);   // 静音也消费，防止环形缓冲满载
                 if (!l->media_props.muted) {
                     float vol = l->media_props.volume;
+                    for (size_t i = 0; i < frames * 2; ++i) src[i] *= vol;   // 音量
+                    process_layer_effects(l.get(), src.data(), frames);      // 音频效果栈
                     if (!l->is_3d) {
                         for (size_t i = 0; i < frames; ++i) {
-                            float sL = src[i * 2] * vol;
-                            float sR = src[i * 2 + 1] * vol;
+                            float sL = src[i * 2], sR = src[i * 2 + 1];
                             dst[i * 2] += sL; dst[i * 2 + 1] += sR;
                             peakL = std::max(peakL, std::fabs(sL));
                             peakR = std::max(peakR, std::fabs(sR));
@@ -264,7 +445,6 @@ void AudioMixer::mix_into(const Scene* scene, const SceneCollection* collection,
                     } else {
                         float lg = 0.0f, rg = 0.0f;
                         spatial_gain(l.get(), scene, z0, &lg, &rg);
-                        lg *= vol; rg *= vol;
                         for (size_t i = 0; i < frames; ++i) {
                             float mono = (src[i * 2] + src[i * 2 + 1]) * 0.5f;
                             float sL = mono * lg, sR = mono * rg;
@@ -291,16 +471,17 @@ void AudioMixer::mix_into(const Scene* scene, const SceneCollection* collection,
                 bs->read_audio(src.data(), frames);
                 if (!l->browser_props.muted) {
                     float vol = l->browser_props.volume;
+                    for (size_t i = 0; i < frames * 2; ++i) src[i] *= vol;   // 音量
+                    process_layer_effects(l.get(), src.data(), frames);      // 音频效果栈
                     if (!l->is_3d) {
                         for (size_t i = 0; i < frames; ++i) {
-                            float sL = src[i * 2] * vol, sR = src[i * 2 + 1] * vol;
+                            float sL = src[i * 2], sR = src[i * 2 + 1];
                             dst[i * 2] += sL; dst[i * 2 + 1] += sR;
                             peakL = std::max(peakL, std::fabs(sL)); peakR = std::max(peakR, std::fabs(sR));
                         }
                     } else {
                         float lg = 0.0f, rg = 0.0f;
                         spatial_gain(l.get(), scene, z0, &lg, &rg);
-                        lg *= vol; rg *= vol;
                         for (size_t i = 0; i < frames; ++i) {
                             float mono = (src[i * 2] + src[i * 2 + 1]) * 0.5f;
                             float sL = mono * lg, sR = mono * rg;
@@ -317,17 +498,61 @@ void AudioMixer::mix_into(const Scene* scene, const SceneCollection* collection,
             continue;
         }
 
+        // 窗口/游戏采集图层：开启「采集该进程音频」时接入进程环回（实时 HWND→PID + 热切换）
+        if ((l->is_window || l->is_game) && l->has_audio()) {
+            DWORD pid = 0;
+            if (auto* ws = dynamic_cast<WindowCaptureSource*>(l->source.get())) pid = ws->target_pid();
+            else if (auto* gs = dynamic_cast<GameCaptureSource*>(l->source.get())) pid = gs->target_pid();
+            float peakL = 0.0f, peakR = 0.0f;
+            if (l->visible && !l->audio_muted && pid) {
+                ProcessLoopbackCapture* pcap = process_capture_for(pid);
+                if (pcap) pcap->read(src.data(), frames); else std::fill(src.begin(), src.end(), 0.0f);
+                float vol = l->audio_volume;
+                for (size_t i = 0; i < frames * 2; ++i) src[i] *= vol;   // 音量
+                process_layer_effects(l.get(), src.data(), frames);      // 音频效果栈
+                if (!l->is_3d) {
+                    for (size_t i = 0; i < frames; ++i) {
+                        float sL = src[i * 2], sR = src[i * 2 + 1];
+                        dst[i * 2] += sL; dst[i * 2 + 1] += sR;
+                        peakL = std::max(peakL, std::fabs(sL)); peakR = std::max(peakR, std::fabs(sR));
+                    }
+                } else {
+                    float lg = 0.0f, rg = 0.0f;
+                    spatial_gain(l.get(), scene, z0, &lg, &rg);
+                    for (size_t i = 0; i < frames; ++i) {
+                        float mono = (src[i * 2] + src[i * 2 + 1]) * 0.5f;
+                        float sL = mono * lg, sR = mono * rg;
+                        dst[i * 2] += sL; dst[i * 2 + 1] += sR;
+                        peakL = std::max(peakL, std::fabs(sL)); peakR = std::max(peakR, std::fabs(sR));
+                    }
+                }
+            }
+            auto& p = levels_[l->id];
+            p.first = std::max(peakL, p.first * 0.85f);
+            p.second = std::max(peakR, p.second * 0.85f);
+            if (levels) levels->push_back({p.first, p.second});
+            continue;
+        }
+
         if (!l->is_audio) continue;
         float peakL = 0.0f, peakR = 0.0f;
 
         if (l->visible && !l->audio_muted) {
-            WasapiAudioCapture* cap = capture_for(l->audio_kind, l->audio_device_id);
-            if (cap) cap->read(src.data(), frames); else std::fill(src.begin(), src.end(), 0.0f);
+            if (l->audio_kind == AudioCaptureKind::ProcessLoopback) {
+                DWORD pid = (DWORD)std::atoi(l->audio_device_id.c_str());
+                ProcessLoopbackCapture* pcap = process_capture_for(pid);
+                if (pcap) pcap->read(src.data(), frames); else std::fill(src.begin(), src.end(), 0.0f);
+            } else {
+                WasapiAudioCapture* cap = capture_for(l->audio_kind, l->audio_device_id);
+                if (cap) cap->read(src.data(), frames); else std::fill(src.begin(), src.end(), 0.0f);
+            }
+            float vol = l->audio_volume;
+            for (size_t i = 0; i < frames * 2; ++i) src[i] *= vol;   // 音量
+            process_layer_effects(l.get(), src.data(), frames);      // 音频效果栈
 
             if (!l->is_3d) {
                 for (size_t i = 0; i < frames; ++i) {
-                    float sL = src[i * 2] * l->audio_volume;
-                    float sR = src[i * 2 + 1] * l->audio_volume;
+                    float sL = src[i * 2], sR = src[i * 2 + 1];
                     dst[i * 2] += sL; dst[i * 2 + 1] += sR;
                     peakL = std::max(peakL, std::fabs(sL));
                     peakR = std::max(peakR, std::fabs(sR));
@@ -343,8 +568,8 @@ void AudioMixer::mix_into(const Scene* scene, const SceneCollection* collection,
                 if (pan < -1.0f) pan = -1.0f;
                 if (pan > 1.0f) pan = 1.0f;
                 float angle = (pan + 1.0f) * (3.14159265f / 4.0f);
-                float lg = std::cosf(angle) * gain * l->audio_volume;
-                float rg = std::sinf(angle) * gain * l->audio_volume;
+                float lg = std::cosf(angle) * gain;
+                float rg = std::sinf(angle) * gain;
                 for (size_t i = 0; i < frames; ++i) {
                     float mono = (src[i * 2] + src[i * 2 + 1]) * 0.5f;
                     float sL = mono * lg, sR = mono * rg;

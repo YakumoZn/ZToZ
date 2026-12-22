@@ -6,6 +6,7 @@
 #include "output.h"
 #include "window_capture.h"
 #include "i18n.h"
+#include "ffmpeg_installer.h"
 #include <commdlg.h>
 #include <shellapi.h>
 #include <shobjidl.h>
@@ -294,22 +295,23 @@ void build_controls_panel(Recorder& recorder, AppSettings& settings, UIState& st
 
     if (!recorder.recording()) {
         if (ImGui::Button(tr("rec.start"), ImVec2(-1.0f, 0.0f))) {
-            AppSettings eff = settings;
-            if (settings.follow_scene_resolution && scene) {
-                eff.canvas_width = scene->width;
-                eff.canvas_height = scene->height;
-                eff.fps = scene->fps;
-            }
-            std::wstring path = make_recording_path(eff);
-            if (!recorder.start(path.c_str(), eff)) {
-                const std::string& err = recorder.last_error();
-                if (err == "ffmpeg.exe not found")
-                    snprintf(st.status_msg, sizeof(st.status_msg), "%s", tr("rec.err_no_ffmpeg"));
-                else
+            if (resolve_ffmpeg_path(settings.ffmpeg_path).empty()) {
+                st.show_ffmpeg_modal = true;   // 缺失 FFmpeg：拦截并打开引导弹窗
+            } else {
+                AppSettings eff = settings;
+                if (settings.follow_scene_resolution && scene) {
+                    eff.canvas_width = scene->width;
+                    eff.canvas_height = scene->height;
+                    eff.fps = scene->fps;
+                }
+                std::wstring path = make_recording_path(eff);
+                if (!recorder.start(path.c_str(), eff)) {
+                    const std::string& err = recorder.last_error();
                     snprintf(st.status_msg, sizeof(st.status_msg), "%s", tr("rec.err_start"));
-                st.status_msg_until = ImGui::GetTime() + 4.0;
-                st.rec_error_msg = err;
-                st.show_rec_error = true;
+                    st.status_msg_until = ImGui::GetTime() + 4.0;
+                    st.rec_error_msg = err;
+                    st.show_rec_error = true;
+                }
             }
         }
     } else {
@@ -731,6 +733,58 @@ static void build_rec_error_modal(UIState& st) {
     if (!open) st.show_rec_error = false;
 }
 
+// ---- FFmpeg 缺失拦截弹窗 ----
+static void build_ffmpeg_missing_modal(UIState& st, AppSettings& settings) {
+    if (!st.show_ffmpeg_modal) return;
+    bool open = true;
+    if (ImGui::BeginPopupModal("##FfmpegMissingModal", &open, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::TextColored(ImVec4(1.0f, 0.5f, 0.3f, 1.0f), "%s", tr("ffmpeg.not_found"));
+        ImGui::Separator();
+
+        FfmpegInstallState fs = ffmpeg_install_state();
+        if (fs.status == 1 || fs.status == 2) {
+            float frac = (fs.total > 0) ? (float)fs.downloaded / (float)fs.total : 0.0f;
+            ImGui::Text("%s", (fs.status == 1) ? tr("ffmpeg.downloading") : tr("ffmpeg.extracting"));
+            ImGui::ProgressBar(frac, ImVec2(-1, 0));
+            if (fs.total > 0) ImGui::Text("%.1f / %.1f MB", fs.downloaded / 1048576.0f, fs.total / 1048576.0f);
+            if (ImGui::Button(tr("ffmpeg.cancel"), ImVec2(120, 0))) cancel_ffmpeg_install();
+        } else if (fs.status == 3) {
+            ImGui::Text("%s", tr("ffmpeg.done"));
+            if (ImGui::Button(tr("rec.start"), ImVec2(140, 0))) { st.show_ffmpeg_modal = false; }
+        } else if (fs.status == 4) {
+            ImGui::TextColored(ImVec4(1, 0.3f, 0.3f, 1), "%s", tr("ffmpeg.failed"));
+            if (ImGui::Button(tr("ffmpeg.download"), ImVec2(160, 0))) start_ffmpeg_install();
+            ImGui::SameLine();
+            if (ImGui::Button(tr("ffmpeg.browse"), ImVec2(160, 0))) {
+                wchar_t buf[MAX_PATH] = {};
+                OPENFILENAMEW ofn{}; ofn.lStructSize = sizeof(ofn); ofn.hwndOwner = g_hwnd;
+                ofn.lpstrFile = buf; ofn.nMaxFile = MAX_PATH;
+                ofn.lpstrFilter = L"ffmpeg.exe\0ffmpeg.exe\0\0";
+                ofn.Flags = OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
+                if (GetOpenFileNameW(&ofn)) settings.ffmpeg_path = utf8_from_wide(buf);
+            }
+        } else {
+            if (ImGui::Button(tr("ffmpeg.download"), ImVec2(200, 0))) start_ffmpeg_install();
+            ImGui::SameLine();
+            if (ImGui::Button(tr("ffmpeg.open_page"), ImVec2(180, 0)))
+                ShellExecuteW(nullptr, L"open", L"https://www.gyan.dev/ffmpeg/builds/", nullptr, nullptr, SW_SHOW);
+            ImGui::SameLine();
+            if (ImGui::Button(tr("ffmpeg.browse"), ImVec2(180, 0))) {
+                wchar_t buf[MAX_PATH] = {};
+                OPENFILENAMEW ofn{}; ofn.lStructSize = sizeof(ofn); ofn.hwndOwner = g_hwnd;
+                ofn.lpstrFile = buf; ofn.nMaxFile = MAX_PATH;
+                ofn.lpstrFilter = L"ffmpeg.exe\0ffmpeg.exe\0\0";
+                ofn.Flags = OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
+                if (GetOpenFileNameW(&ofn)) { settings.ffmpeg_path = utf8_from_wide(buf); save_settings(settings, settings_path().c_str()); }
+            }
+        }
+        ImGui::Separator();
+        if (ImGui::Button(tr("rec.error_ok"), ImVec2(120, 0))) st.show_ffmpeg_modal = false;
+        ImGui::EndPopup();
+    }
+    if (!open) st.show_ffmpeg_modal = false;
+}
+
 // ---- 默认工作区布局（DockBuilder）----
 static void setup_default_dock_layout(ImGuiID dockspace_id, const ImVec2& size) {
     ImGui::DockBuilderRemoveNode(dockspace_id);
@@ -881,6 +935,8 @@ void ui_build(UIState& st, SceneCollection& collection, CompositionCommandQueue&
                     source_list.push_back(src);
                     CompositionCommand c; c.type = CompositionCommand::Type::AddWindowCapture;
                     c.source = src->id; c.window_props = src->window_props();
+                    c.name = st.pending_create_name.empty() ? t : st.pending_create_name;
+                    c.visible = st.pending_create_visible;
                     queue.push(c);
                 }
                 st.show_window_picker = false;
@@ -895,6 +951,7 @@ void ui_build(UIState& st, SceneCollection& collection, CompositionCommandQueue&
     build_rename_scene_modal(st, queue);
     build_update_modal(st, settings, update_info);
     build_rec_error_modal(st);
+    build_ffmpeg_missing_modal(st, settings);
     handle_eyedropper(st, collection, queue);
 
     // 显式手势状态：任一 ImGui 控件激活、视口左键拖拽、或右键拖摄像机

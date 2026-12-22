@@ -1,7 +1,10 @@
 #include "ui_internal.h"
 #include "capture.h"
 #include "game_capture.h"
+#include "window_capture.h"
+#include "image.h"
 #include <commdlg.h>
+#include <unordered_set>
 
 namespace z2z {
 
@@ -72,6 +75,145 @@ void camera_parent_combo(Scene& scene, CompositionCommandQueue& queue) {
         }
         ImGui::EndCombo();
     }
+}
+
+// ---- 统一新建图层弹窗 ----
+// 类型编码：0=Null 1=Solid 2=Text 3=Media 4=Browser 5=Display 6=Window 7=Game 8=AudioDesktop 10=AudioProcess 11=Comp 12=Image 13=ReuseSource
+static std::string auto_name(const Scene& scene, const std::string& base) {
+    int max_n = 0;
+    for (auto& l : scene.layers()) {
+        if (l->name == base) { if (max_n < 1) max_n = 1; continue; }
+        if (l->name.rfind(base + " ", 0) == 0) {
+            int n = atoi(l->name.c_str() + base.size() + 1);
+            if (n > max_n) max_n = n;
+        }
+    }
+    return (max_n == 0) ? base : (base + " " + std::to_string(max_n + 1));
+}
+
+static void open_create_modal(UIState& st, Scene& scene, int type, const std::string& base) {
+    st.create_layer_type = type;
+    st.create_layer_visible = true;
+    st.create_pre_source = 0;
+    st.create_pre_nested = 0;
+    st.create_pre_image_path.clear();
+    std::string nm = auto_name(scene, base);
+    snprintf(st.create_layer_name, sizeof(st.create_layer_name), "%s", nm.c_str());
+    st.create_modal_open_pending = true;   // 延迟到 BeginPopup 作用域之外再 OpenPopup
+    ImGui::CloseCurrentPopup();            // 关闭当前菜单/弹出层，避免叠加
+}
+
+static SourceId import_image_path(const wchar_t* path, std::vector<std::shared_ptr<Z2ZSource>>& sources,
+                                  SourceRegistry& registry, std::vector<ID3D11ShaderResourceView*>& textures) {
+    int iw = 0, ih = 0;
+    ID3D11ShaderResourceView* srv = load_image_srv(g_dev, path, &iw, &ih);
+    if (!srv) return 0;
+    auto s = std::make_shared<StaticSource>();
+    s->texture = srv; s->width = iw; s->height = ih;
+    std::wstring ws(path);
+    size_t slash = ws.find_last_of(L"\\/");
+    std::wstring base = (slash == std::wstring::npos) ? ws : ws.substr(slash + 1);
+    s->name = to_utf8(base); s->file_path = to_utf8(ws);
+    registry.add(s); sources.push_back(s); textures.push_back(srv);
+    return s->id;
+}
+
+static void build_create_layer_modal(UIState& st, Scene& scene, CompositionCommandQueue& queue,
+                                     SourceRegistry& registry,
+                                     std::vector<std::shared_ptr<Z2ZSource>>& sources,
+                                     std::vector<ID3D11ShaderResourceView*>& textures) {
+    if (st.create_layer_type < 0) return;
+    std::string modal_id = std::string(tr("layer.create_title")) + "###CreateLayerModal";
+    // 延迟 OpenPopup：在 BeginPopup 作用域之外统一触发，规避 ID 栈错位
+    if (st.create_modal_open_pending) {
+        ImGui::OpenPopup(modal_id.c_str());
+        st.create_modal_open_pending = false;
+    }
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSizeConstraints(ImVec2(420, 0), ImVec2(560, 600));
+    bool open = true;
+    bool close_now = false;
+    if (ImGui::BeginPopupModal(modal_id.c_str(), &open, ImGuiWindowFlags_AlwaysAutoResize)) {
+        if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        bool enter = ImGui::InputText("##name", st.create_layer_name, sizeof(st.create_layer_name),
+                                      ImGuiInputTextFlags_AutoSelectAll | ImGuiInputTextFlags_EnterReturnsTrue);
+        ImGui::Checkbox(tr("layer.create_visible"), &st.create_layer_visible);
+
+        bool can_ok = (st.create_layer_name[0] != 0);
+        if (st.create_layer_type == 12) {   // 图片：新建本地 + 浏览
+            if (ImGui::Button(tr("layer.create_browse"))) {
+                wchar_t buf[MAX_PATH] = {};
+                OPENFILENAMEW ofn{}; ofn.lStructSize = sizeof(ofn); ofn.hwndOwner = g_hwnd;
+                ofn.lpstrFile = buf; ofn.nMaxFile = MAX_PATH;
+                ofn.lpstrFilter = L"Images\0*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.gif\0All\0*.*\0";
+                ofn.Flags = OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
+                if (GetOpenFileNameW(&ofn)) st.create_pre_image_path = utf8_from_wide(buf);
+            }
+            ImGui::SameLine();
+            if (st.create_pre_image_path.empty()) {
+                ImGui::TextUnformatted(tr("layer.create_no_image"));
+            } else {
+                std::wstring wp = wide_from_utf8(st.create_pre_image_path);
+                size_t s = wp.find_last_of(L"\\/");
+                std::wstring base = (s == std::wstring::npos) ? wp : wp.substr(s + 1);
+                ImGui::TextWrapped("%s", to_utf8(base).c_str());
+            }
+            can_ok = can_ok && !st.create_pre_image_path.empty();   // 叠加，不覆盖名称校验
+        }
+
+        ImGui::Separator();
+        ImGui::BeginDisabled(!can_ok);
+        bool ok_clicked = ImGui::Button(tr("btn.ok"), ImVec2(120, 0));
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (ImGui::Button(tr("btn.cancel"), ImVec2(120, 0))) close_now = true;
+        bool esc = ImGui::IsKeyPressed(ImGuiKey_Escape);
+        bool confirm = (enter && can_ok) || (ok_clicked && can_ok);
+
+        if (confirm) {
+            CompositionCommand c;
+            c.name = st.create_layer_name;
+            c.visible = st.create_layer_visible;
+            bool deferred = false;
+            switch (st.create_layer_type) {
+            case 0: c.type = CompositionCommand::Type::AddNull; break;
+            case 1: c.type = CompositionCommand::Type::AddSolid; c.solid_color[0]=c.solid_color[1]=c.solid_color[2]=c.solid_color[3]=1.0f; break;
+            case 2: c.type = CompositionCommand::Type::AddText; break;
+            case 3: st.pending_create_name = st.create_layer_name; st.pending_create_visible = st.create_layer_visible; st.import_media_requested = true; deferred = true; break;
+            case 4: c.type = CompositionCommand::Type::AddBrowser; break;
+            case 5: for (auto& s : sources) if (dynamic_cast<DxgiCaptureSource*>(s.get())) { c.source = s->id; break; } c.type = CompositionCommand::Type::AddLayer; break;
+            case 6: st.pending_create_name = st.create_layer_name; st.pending_create_visible = st.create_layer_visible; st.show_window_picker = true; deferred = true; break;
+            case 7: {
+                auto g = std::make_shared<GameCaptureSource>(); g->name = c.name;
+                if (g->init(g_dev, g_ctx)) { registry.add(g); c.source = g->id; c.type = CompositionCommand::Type::AddGameCapture; }
+                else deferred = true;
+                break;
+            }
+            case 8: c.type = CompositionCommand::Type::AddAudio; c.audio_kind = AudioCaptureKind::DesktopLoopback; break;
+            case 10: c.type = CompositionCommand::Type::AddAudio; c.audio_kind = AudioCaptureKind::ProcessLoopback; c.audio_device_id = st.create_pre_audio_dev; break;
+            case 11: c.type = CompositionCommand::Type::AddComp; c.nested_scene = st.create_pre_nested; break;
+            case 12: {
+                std::wstring wp = wide_from_utf8(st.create_pre_image_path);
+                SourceId sid = import_image_path(wp.c_str(), sources, registry, textures);
+                if (sid) { c.type = CompositionCommand::Type::AddLayer; c.source = sid; }
+                else deferred = true;
+                break;
+            }
+            case 13: c.type = CompositionCommand::Type::AddLayer; c.source = st.create_pre_source; break;
+            default: deferred = true; break;
+            }
+            if (!deferred) queue.push(c);
+            close_now = true;
+        }
+
+        if (close_now || esc || !open) {
+            ImGui::CloseCurrentPopup();
+            st.create_layer_type = -1;
+        }
+        ImGui::EndPopup();
+    }
+    if (!open) { ImGui::CloseCurrentPopup(); st.create_layer_type = -1; }
 }
 
 void build_layers_panel(UIState& st, Scene& scene, SceneCollection& collection,
@@ -187,60 +329,17 @@ void build_layers_panel(UIState& st, Scene& scene, SceneCollection& collection,
         ImGui::OpenPopup("AddLayerPopup");
     }
     if (ImGui::BeginPopup("AddLayerPopup")) {
-        if (ImGui::MenuItem(tr("add.display_capture"))) {
-            for (auto& s : sources) {
-                if (dynamic_cast<DxgiCaptureSource*>(s.get())) {
-                    CompositionCommand c; c.type = CompositionCommand::Type::AddLayer; c.source = s->id;
-                    queue.push(c);
-                    break;
-                }
-            }
-        }
-        if (ImGui::MenuItem(tr("add.window_capture"))) {
-            st.show_window_picker = true;
-        }
-        if (ImGui::MenuItem(tr("add.image"))) {
-            st.import_image_requested = true;
-        }
-        if (ImGui::MenuItem(tr("add.null"))) {
-            CompositionCommand c; c.type = CompositionCommand::Type::AddNull; c.name = tr("null.default_name");
-            queue.push(c);
-        }
-        if (ImGui::MenuItem(tr("add.audio_capture"))) {
-            CompositionCommand c; c.type = CompositionCommand::Type::AddAudio;
-            c.audio_kind = AudioCaptureKind::DesktopLoopback; c.name = tr("add.audio_capture");
-            queue.push(c);
-        }
-        if (ImGui::MenuItem(tr("add.solid"))) {
-            CompositionCommand c; c.type = CompositionCommand::Type::AddSolid;
-            c.name = tr("add.solid");
-            c.solid_color[0] = 1.0f; c.solid_color[1] = 1.0f; c.solid_color[2] = 1.0f; c.solid_color[3] = 1.0f;
-            queue.push(c);
-        }
-        if (ImGui::MenuItem(tr("add.text"))) {
-            CompositionCommand c; c.type = CompositionCommand::Type::AddText;
-            c.name = tr("add.text");
-            queue.push(c);
-        }
-        if (ImGui::MenuItem(tr("add.media"))) {
-            st.import_media_requested = true;
-        }
-        if (ImGui::MenuItem(tr("add.browser"))) {
-            CompositionCommand c; c.type = CompositionCommand::Type::AddBrowser;
-            c.name = tr("add.browser");
-            queue.push(c);
-        }
-        if (ImGui::MenuItem(tr("add.game_capture"))) {
-            auto g = std::make_shared<GameCaptureSource>();
-            g->name = "Game";
-            if (g->init(g_dev, g_ctx)) {
-                registry.add(g);
-                CompositionCommand c; c.type = CompositionCommand::Type::AddGameCapture;
-                c.source = g->id;
-                queue.push(c);
-            }
-        }
-        // 合成（嵌套场景）二级菜单：过滤当前场景自身与会导致循环嵌套的场景
+        if (ImGui::MenuItem(tr("add.display_capture"))) open_create_modal(st, scene, 5, tr("add.display_capture"));
+        if (ImGui::MenuItem(tr("add.window_capture"))) open_create_modal(st, scene, 6, tr("add.window_capture"));
+        if (ImGui::MenuItem(tr("add.image"))) open_create_modal(st, scene, 12, tr("add.image"));
+        if (ImGui::MenuItem(tr("add.null"))) open_create_modal(st, scene, 0, tr("null.default_name"));
+        if (ImGui::MenuItem(tr("add.audio_capture"))) open_create_modal(st, scene, 8, tr("add.audio_capture"));
+        if (ImGui::MenuItem(tr("add.process_audio"))) { st.process_audio_popup_pending = true; ImGui::CloseCurrentPopup(); }
+        if (ImGui::MenuItem(tr("add.solid"))) open_create_modal(st, scene, 1, tr("add.solid"));
+        if (ImGui::MenuItem(tr("add.text"))) open_create_modal(st, scene, 2, tr("add.text"));
+        if (ImGui::MenuItem(tr("add.media"))) open_create_modal(st, scene, 3, tr("add.media"));
+        if (ImGui::MenuItem(tr("add.browser"))) open_create_modal(st, scene, 4, tr("add.browser"));
+        if (ImGui::MenuItem(tr("add.game_capture"))) open_create_modal(st, scene, 7, tr("add.game_capture"));
         if (ImGui::BeginMenu(tr("add.comp"))) {
             bool any = false;
             SceneId cur_id = scene.id;
@@ -249,9 +348,8 @@ void build_layers_panel(UIState& st, Scene& scene, SceneCollection& collection,
                 if (collection.would_create_scene_cycle(cur_id, s.id)) continue;
                 any = true;
                 if (ImGui::MenuItem(s.name.c_str())) {
-                    CompositionCommand c; c.type = CompositionCommand::Type::AddComp;
-                    c.nested_scene = s.id; c.name = s.name;
-                    queue.push(c);
+                    open_create_modal(st, scene, 11, s.name);
+                    st.create_pre_nested = s.id;
                 }
             }
             if (!any) ImGui::TextDisabled("%s", tr("add.comp_none"));
@@ -261,8 +359,8 @@ void build_layers_panel(UIState& st, Scene& scene, SceneCollection& collection,
         if (ImGui::BeginMenu(tr("add.existing_sources"))) {
             for (auto& s : sources) {
                 if (ImGui::MenuItem(s->name.c_str())) {
-                    CompositionCommand c; c.type = CompositionCommand::Type::AddLayer; c.source = s->id;
-                    queue.push(c);
+                    open_create_modal(st, scene, 13, s->name);
+                    st.create_pre_source = s->id;
                 }
             }
             ImGui::EndMenu();
@@ -270,6 +368,38 @@ void build_layers_panel(UIState& st, Scene& scene, SceneCollection& collection,
         ImGui::EndPopup();
     }
     ImGui::End();
+
+    build_create_layer_modal(st, scene, queue, registry, sources, textures);
+
+    // 应用程序音频捕获（按进程）弹窗
+    if (st.process_audio_popup_pending) {
+        ImGui::OpenPopup("ProcessAudioPopup");
+        st.process_audio_popup_pending = false;
+    }
+    if (ImGui::BeginPopup("ProcessAudioPopup")) {
+        static std::vector<std::pair<DWORD, std::string>> procs;
+        procs.clear();
+        auto wins = enum_visible_windows(nullptr);
+        std::unordered_set<DWORD> seen;
+        for (auto& w : wins) {
+            DWORD pid = 0;
+            GetWindowThreadProcessId(w.hwnd, &pid);
+            if (!pid || seen.count(pid)) continue;
+            seen.insert(pid);
+            std::string t = to_utf8(w.title);
+            if (t.empty()) t = "PID " + std::to_string(pid);
+            procs.push_back({pid, t});
+        }
+        if (procs.empty()) ImGui::TextDisabled("%s", tr("add.process_audio_none"));
+        for (auto& p : procs) {
+            if (ImGui::MenuItem(p.second.c_str())) {
+                open_create_modal(st, scene, 10, p.second);
+                st.create_pre_audio_dev = std::to_string(p.first);
+                ImGui::CloseCurrentPopup();
+            }
+        }
+        ImGui::EndPopup();
+    }
 
     // 图像导入延后到弹窗关闭后执行（避免在 Popup 菜单内打开原生文件框）
     if (st.import_image_requested) {
@@ -297,7 +427,8 @@ void build_layers_panel(UIState& st, Scene& scene, SceneCollection& collection,
             mp.file_path = to_utf8(path);
             CompositionCommand c; c.type = CompositionCommand::Type::AddMedia;
             c.media_props = mp;
-            c.name = "Media";
+            c.name = st.pending_create_name.empty() ? "Media" : st.pending_create_name;
+            c.visible = st.pending_create_visible;
             queue.push(c);
         }
     }

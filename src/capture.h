@@ -5,11 +5,18 @@
 #include <dxgi1_2.h>
 #include <atomic>
 #include <thread>
+#include <memory>
 #include <cstdio>
 #include "scene.h"
 #include "gpu_sync.h"
 
 namespace z2z {
+
+class DxgiDesktopCapture;   // 前置声明
+
+// 按 HMONITOR 归一化主键共享同一进程的 DXGI Desktop Duplication 实例（引用计数）。
+// monitor == nullptr 时归一化为主显示器，杜绝 nullptr 与主屏 HMONITOR 建两个 DuplicateOutput。
+std::shared_ptr<DxgiDesktopCapture> acquire_shared_dxgi_capture(ID3D11Device* consumer_dev, HMONITOR monitor);
 
 // 采集器：生产者设备 A 复制桌面帧到共享纹理（三缓冲 + KeyedMutex），
 // 消费者设备 B 通过 begin_read/end_read 跨设备读取。
@@ -27,6 +34,7 @@ public:
     void end_read(SharedFrameSlot* slot) { swap_.end_read(slot); }
     bool active() const { return active_.load(); }
     HRESULT last_acquire_hr() const { return swap_.last_acquire_hr(); }
+    HRESULT last_error() const { return last_error_.load(); }
     UINT width() const { return width_; }
     UINT height() const { return height_; }
 
@@ -49,6 +57,7 @@ private:
     std::thread thread_;
     std::atomic<bool> running_{false};
     std::atomic<bool> active_{false};
+    std::atomic<HRESULT> last_error_{S_OK};   // 最近一次 DuplicateOutput / AcquireNextFrame 失败码
     UINT width_ = 0, height_ = 0;
     DXGI_FORMAT format_ = DXGI_FORMAT_UNKNOWN;
     bool logged_frame_info_ = false;   // 是否已打印过一次桌面帧格式
@@ -58,16 +67,19 @@ private:
 // 可被 Layer 引用的采集源（Z2ZSource 多态）
 class DxgiCaptureSource final : public Z2ZSource {
 public:
-    bool init(ID3D11Device* consumerDevice) { return capture_.init(consumerDevice); }
-    void shutdown() { capture_.shutdown(); }
+    bool init(ID3D11Device* consumerDevice) {
+        capture_ = acquire_shared_dxgi_capture(consumerDevice, nullptr);
+        return (bool)capture_;
+    }
+    void shutdown() { capture_.reset(); }
 
     HRESULT begin_read(ID3D11ShaderResourceView*& srv) override {
         SharedFrameSlot* slot = nullptr;
-        if (capture_.begin_read(slot) != SyncResult::Ok) {
+        if (!capture_ || capture_->begin_read(slot) != SyncResult::Ok) {
             current_ = nullptr;
             if (!logged_fail_) {
                 std::printf("[capture] begin_read timeout hr=0x%08X (waiting first frame)\n",
-                            (unsigned)capture_.last_acquire_hr());
+                            (unsigned)(capture_ ? capture_->last_acquire_hr() : E_FAIL));
                 logged_fail_ = true;
             }
             return E_FAIL;
@@ -75,17 +87,17 @@ public:
         srv = slot->srvB;
         current_ = slot;
         if (!logged_ok_) {
-            width = (int)capture_.width(); height = (int)capture_.height();   // 同步真实桌面尺寸
+            width = (int)capture_->width(); height = (int)capture_->height();
             std::printf("[capture] first frame read OK\n"); logged_ok_ = true;
         }
         return S_OK;
     }
     void end_read() override {
-        if (current_) { capture_.end_read(current_); current_ = nullptr; }
+        if (current_) { capture_->end_read(current_); current_ = nullptr; }
     }
 
 private:
-    DxgiDesktopCapture capture_;
+    std::shared_ptr<DxgiDesktopCapture> capture_;
     SharedFrameSlot* current_ = nullptr;
     bool logged_ok_ = false;
     bool logged_fail_ = false;

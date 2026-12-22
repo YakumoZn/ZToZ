@@ -36,6 +36,8 @@ struct CompositionCommand {
     bool flag = false;
     // SetName / RenameScene / NewScene
     std::string name;
+    // Add* 命令：创建后可见
+    bool visible = true;
     // SetSource / AddLayer
     SourceId source = 0;
     // SetParent
@@ -80,6 +82,11 @@ struct CompositionCommand {
     bool effect_enabled = true;
     CropEffectParams crop_params;
     ChromaKeyEffectParams chroma_key_params;
+    GainEffectParams gain_params;
+    GateEffectParams gate_params;
+    CompressorEffectParams compressor_params;
+    ColorCorrectionEffectParams color_correction_params;
+    RoundedRectEffectParams rounded_rect_params;
 };
 
 class CompositionCommandQueue {

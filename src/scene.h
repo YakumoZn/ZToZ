@@ -30,7 +30,7 @@ using SceneId  = uint32_t;
 inline constexpr int kMaxNestDepth = 8;
 
 // 音频采集类型：桌面回环（Loopback）或麦克风
-enum class AudioCaptureKind { DesktopLoopback, Microphone };
+enum class AudioCaptureKind { DesktopLoopback, Microphone, ProcessLoopback };
 
 // 源：媒体生产者（多态）。CompositionThread 每帧 begin_read 取纹理、帧末 end_read 释放。
 struct Z2ZSource {
@@ -212,6 +212,7 @@ struct WindowCaptureProps {
     bool capture_cursor = true;
     bool hide_border = true;
     bool allow_transparency = false;
+    bool capture_audio = false;   // 采集该进程音频（Process Loopback）
 };
 
 // 游戏采集属性（is_game 时 source 指向 GameCaptureSource；三模式 + DXGI 兜底）
@@ -226,6 +227,7 @@ struct GameCaptureProps {
     bool hide_border = true;
     bool allow_transparency = false;
     bool dxgi_fallback = true;
+    bool capture_audio = true;     // 新建游戏采集默认采集该进程音频
 };
 
 class Scene;  // 前置声明（供 Layer 的带父级矩阵方法使用）
@@ -343,6 +345,16 @@ struct Layer {
     const LayerEffect* find_effect(EffectType t) const {
         for (auto& e : effects) if (e.type == t) return &e;
         return nullptr;
+    }
+    // 图层能力判定（效果隔离用）
+    bool has_visual() const { return !is_null && !is_audio; }
+    bool has_audio() const {
+        if (is_audio) return true;
+        if (is_media) return true;
+        if (is_browser) return true;
+        if (is_window) return window_props.capture_audio;
+        if (is_game) return game_props.capture_audio;
+        return false;
     }
     // 源像素尺寸（裁剪换算用；源尺寸未知/过小回退 layer w/h）
     void source_size(int& sw, int& sh) const {
@@ -464,11 +476,16 @@ public:
 
     LayerId add_layer(std::shared_ptr<Layer> l) {
         l->id = next_layer_id_++;
-        layers_.push_back(l);
+        layers_.insert(layers_.begin(), l);   // 新建统一置顶（index 0 = 最顶层，列表摄像机正下方第一行）
         index_[l->id] = l;
+        last_added_ = l->id;
         mark_dirty();
         return l->id;
     }
+
+    // 最近一次 add_layer 创建的新图层 id（UI 自动选中用，读后应清零）
+    LayerId last_added() const { return last_added_; }
+    void clear_last_added() { last_added_ = 0; }
 
     std::shared_ptr<Layer> layer(LayerId id) const {
         auto it = index_.find(id);
@@ -587,6 +604,7 @@ private:
     std::vector<std::shared_ptr<Layer>> layers_;                 // 有序，index 0 = 最顶层
     std::unordered_map<LayerId, std::shared_ptr<Layer>> index_;
     LayerId next_layer_id_ = 1;
+    LayerId last_added_ = 0;   // 最近新建图层 id（自动选中）
     bool dirty_ = true;
     std::vector<Segment> segments_;
 };

@@ -67,6 +67,7 @@ bool load_settings(AppSettings& s, const wchar_t* path) {
     if (j.contains("fps"))                s.fps = j["fps"].get<int>();
     if (j.contains("follow_scene_resolution")) s.follow_scene_resolution = j["follow_scene_resolution"].get<bool>();
     if (j.contains("recording_dir"))      s.recording_dir = j["recording_dir"].get<std::string>();
+    if (j.contains("ffmpeg_path"))        s.ffmpeg_path = j["ffmpeg_path"].get<std::string>();
     if (j.contains("encoder"))            s.encoder = j["encoder"].get<std::string>();
     if (j.contains("rate_control"))       s.rate_control = j["rate_control"].get<std::string>();
     if (j.contains("crf"))                s.crf = j["crf"].get<int>();
@@ -93,6 +94,7 @@ bool save_settings(const AppSettings& s, const wchar_t* path) {
     j["fps"] = s.fps;
     j["follow_scene_resolution"] = s.follow_scene_resolution;
     j["recording_dir"] = s.recording_dir;
+    j["ffmpeg_path"] = s.ffmpeg_path;
     j["encoder"] = s.encoder;
     j["rate_control"] = s.rate_control;
     j["crf"] = s.crf;

@@ -15,6 +15,14 @@ struct VisualParams {
     float key_color[3] = {0.0f, 1.0f, 0.0f};
     float similarity = 0.40f, smoothness = 0.08f, spill = 0.10f;
     bool y_flip = false;   // 3D（y-up）顶点裁剪方向
+    // 色彩校正
+    bool color_enabled = false;
+    float gamma = 1.0f, contrast = 0.0f, brightness = 0.0f, saturation = 0.0f, hue_shift = 0.0f;
+    // 圆角与描边（rect_size 为裁剪后可见像素尺寸，供 PS 精确 SDF）
+    bool rounded_enabled = false;
+    float radius_px = 24.0f, feather_px = 1.0f, border_width_px = 0.0f;
+    float border_color[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    float rect_size[2] = {0.0f, 0.0f};
 };
 
 // 默认 effect：World * ViewProj + image 采样，单 Pass 内联 opacity / crop / chroma。

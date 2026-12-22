@@ -158,6 +158,7 @@ void CompositionCommandQueue::drain_into(SceneCollection& collection, SourceRegi
                 auto l = std::make_shared<Layer>();
                 l->source = s;
                 l->name = s->name;
+                l->visible = c.visible;
                 if (dynamic_cast<DxgiCaptureSource*>(s.get())) {
                     // 显示器采集：等比铺满当前画布并居中（cover）
                     float aspect = (s->width > 0 && s->height > 0) ? (float)s->width / (float)s->height : 1.0f;
@@ -254,6 +255,7 @@ void CompositionCommandQueue::drain_into(SceneCollection& collection, SourceRegi
                 auto l = std::make_shared<Layer>();
                 l->is_null = true;
                 l->name = c.name.empty() ? "Null" : c.name;
+                l->visible = c.visible;
                 l->w = 200.0f; l->h = 200.0f;
                 sc->add_layer(l);
             }
@@ -272,7 +274,9 @@ void CompositionCommandQueue::drain_into(SceneCollection& collection, SourceRegi
                 auto l = std::make_shared<Layer>();
                 l->is_audio = true;
                 l->audio_kind = c.audio_kind;
+                l->audio_device_id = c.audio_device_id;
                 l->name = c.name.empty() ? "Audio" : c.name;
+                l->visible = c.visible;
                 l->w = 200.0f; l->h = 200.0f;
                 sc->add_layer(l);
             }
@@ -376,6 +380,7 @@ void CompositionCommandQueue::drain_into(SceneCollection& collection, SourceRegi
                 l->is_solid = true;
                 for (int i = 0; i < 4; ++i) l->solid_color[i] = c.solid_color[i];
                 l->name = solid->name;
+                l->visible = c.visible;
                 // 默认尺寸按当前场景画布尺寸（或 400×400 居中）
                 float dw = sc->width > 0 ? (float)sc->width : screen_w;
                 float dh = sc->height > 0 ? (float)sc->height : screen_h;
@@ -401,6 +406,7 @@ void CompositionCommandQueue::drain_into(SceneCollection& collection, SourceRegi
                 l->is_comp = true;
                 l->nested_scene_id = c.nested_scene;
                 l->name = c.name.empty() ? target->name : c.name;
+                l->visible = c.visible;
                 float dw = target->width > 0 ? (float)target->width : 400.0f;
                 float dh = target->height > 0 ? (float)target->height : 400.0f;
                 l->w = dw; l->h = dh;
@@ -425,6 +431,7 @@ void CompositionCommandQueue::drain_into(SceneCollection& collection, SourceRegi
                 l->is_text = true;
                 l->text_props = TextProps{};
                 l->name = c.name.empty() ? "Text" : c.name;
+                l->visible = c.visible;
                 l->w = 400.0f; l->h = 160.0f;
                 l->x = (screen_w - l->w) * 0.5f;
                 l->y = (screen_h - l->h) * 0.5f;
@@ -447,6 +454,7 @@ void CompositionCommandQueue::drain_into(SceneCollection& collection, SourceRegi
                 l->is_media = true;
                 l->media_props = c.media_props;
                 l->name = c.name.empty() ? "Media" : c.name;
+                l->visible = c.visible;
                 int vw = 0, vh = 0;
                 probe_media_video_size(c.media_props.file_path, vw, vh);
                 if (vw > 0 && vh > 0) {
@@ -481,6 +489,7 @@ void CompositionCommandQueue::drain_into(SceneCollection& collection, SourceRegi
                 l->is_browser = true;
                 l->browser_props = c.browser_props;
                 l->name = c.name.empty() ? "Browser" : c.name;
+                l->visible = c.visible;
                 l->w = (float)c.browser_props.width;
                 l->h = (float)c.browser_props.height;
                 l->x = (screen_w - l->w) * 0.5f;
@@ -512,6 +521,7 @@ void CompositionCommandQueue::drain_into(SceneCollection& collection, SourceRegi
                 auto l = std::make_shared<Layer>();
                 l->source = s;
                 l->name = s->name;
+                l->visible = c.visible;
                 l->is_window = true;
                 l->window_props = c.window_props;
                 l->w = 400.0f; l->h = 300.0f;
@@ -533,6 +543,7 @@ void CompositionCommandQueue::drain_into(SceneCollection& collection, SourceRegi
                 l->source = s;
                 l->name = s->name.empty() ? "Game" : s->name;
                 l->is_game = true;
+                l->visible = c.visible;
                 l->game_props = c.game_props;
                 l->w = 640.0f; l->h = 360.0f;
                 l->x = (screen_w - l->w) * 0.5f;
@@ -554,6 +565,9 @@ void CompositionCommandQueue::drain_into(SceneCollection& collection, SourceRegi
         case CompositionCommand::Type::AddLayerEffect: {
             auto l = sc ? sc->layer(c.layer) : nullptr;
             if (!l) break;
+            // 二次准入校验：绝不允许非法组合入栈
+            const IEffectHandler* h = find_effect_handler((EffectType)c.effect_type);
+            if (h && !h->supports_layer(*l)) break;
             bool exists = false;
             for (auto& e : l->effects) if (e.type == (EffectType)c.effect_type) { exists = true; break; }
             if (exists) break;   // unique_per_layer 防重复
@@ -563,6 +577,11 @@ void CompositionCommandQueue::drain_into(SceneCollection& collection, SourceRegi
             e.enabled = c.effect_enabled;
             e.crop = c.crop_params;
             e.chroma_key = c.chroma_key_params;
+            e.gain = c.gain_params;
+            e.gate = c.gate_params;
+            e.compressor = c.compressor_params;
+            e.color_correction = c.color_correction_params;
+            e.rounded_rect = c.rounded_rect_params;
             l->effects.push_back(e);
             break;
         }
@@ -599,6 +618,11 @@ void CompositionCommandQueue::drain_into(SceneCollection& collection, SourceRegi
                     e.enabled = c.effect_enabled;
                     if (e.type == EffectType::Crop) e.crop = c.crop_params;
                     else if (e.type == EffectType::ChromaKey) e.chroma_key = c.chroma_key_params;
+                    else if (e.type == EffectType::AudioGain) e.gain = c.gain_params;
+                    else if (e.type == EffectType::AudioGate) e.gate = c.gate_params;
+                    else if (e.type == EffectType::AudioCompressor) e.compressor = c.compressor_params;
+                    else if (e.type == EffectType::ColorCorrection) e.color_correction = c.color_correction_params;
+                    else if (e.type == EffectType::RoundedRect) e.rounded_rect = c.rounded_rect_params;
                     break;
                 }
             }
