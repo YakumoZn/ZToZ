@@ -5,6 +5,7 @@
 *.ilk
 *.lib
 *.exp
+*.dll
 build/
 build_nmake/
 out/
@@ -15,6 +16,7 @@ workspace.z2z
 run.log
 run.log.err
 imgui.ini
+z2z_layout.ini
 test_*
 *.mp4
 *.mkv
