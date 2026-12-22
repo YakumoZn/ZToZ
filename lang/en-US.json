@@ -406,5 +406,10 @@
   "stream.video_bitrate": "Video Bitrate (kbps)",
   "stream.audio_bitrate": "Audio Bitrate (kbps)",
   "stream.hint": "Resolution/FPS/encoder from Output page; 2s keyframe + CBR enforced",
-  "stream.locked": "Streaming - locked"
+  "stream.locked": "Streaming - locked",
+  "settings.record_backend": "Recording Backend",
+  "settings.record_backend_mf": "Native Media Foundation (no FFmpeg)",
+  "settings.record_backend_ffmpeg": "FFmpeg (fallback)",
+  "settings.record_bitrate": "Recording Video Bitrate (kbps)",
+  "settings.record_backend_hint": "Native mode writes fragmented MP4 as it records, usually keeping data on abnormal exit"
 }

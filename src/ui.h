@@ -51,6 +51,7 @@ struct UIState {
     // FFmpeg 缺失拦截弹窗
     bool show_ffmpeg_modal = false;
     bool ffmpeg_modal_just_started = false;   // 用于自动开始下载
+    bool ffmpeg_modal_open_pending = false;   // 延迟打开标志（避免在按钮作用域内 OpenPopup）
 
     // 虚拟摄像机注册引导弹窗（##VcamRegModal）
     bool show_vcam_reg_modal = false;          // 弹窗打开状态

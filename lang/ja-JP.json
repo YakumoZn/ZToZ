@@ -406,5 +406,10 @@
   "stream.video_bitrate": "映像ビットレート (kbps)",
   "stream.audio_bitrate": "音声ビットレート (kbps)",
   "stream.hint": "解像度/FPS/エンコーダーは出力ページ準拠；2秒キーフレーム + CBR 強制",
-  "stream.locked": "配信中 - ロック中"
+  "stream.locked": "配信中 - ロック中",
+  "settings.record_backend": "録画バックエンド",
+  "settings.record_backend_mf": "ネイティブ Media Foundation（FFmpeg 不要）",
+  "settings.record_backend_ffmpeg": "FFmpeg（フォールバック）",
+  "settings.record_bitrate": "録画映像ビットレート (kbps)",
+  "settings.record_backend_hint": "ネイティブモードはフラグメント MP4 で録画中に書き込み、異常終了時も録画済みデータを保持"
 }

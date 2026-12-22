@@ -1,4 +1,5 @@
 #include "output.h"
+#include "mf_recorder.h"
 #include "audio.h"
 #include "ffmpeg_installer.h"
 #include <cstring>
@@ -262,18 +263,42 @@ void FfmpegPipeOutput::writer_loop() {
 
 // ---- Recorder ----
 
+Recorder::~Recorder() = default;
+
+uint64_t Recorder::frame_count() const {
+    return backend_ == 0 ? mf_->frame_count() : output_.frame_count();
+}
+
 bool Recorder::init(ID3D11Device* dev) {
     dev_ = dev;
+    if (!mf_) { mf_ = new MfRecorder(); mf_->init(dev); }
     return true;
 }
 
 void Recorder::shutdown() {
     stop();
+    if (mf_) { mf_->shutdown(); delete mf_; mf_ = nullptr; }
     dev_ = nullptr;
 }
 
 bool Recorder::start(const wchar_t* path, const AppSettings& settings) {
     if (started_) stop();
+
+    backend_ = settings.recording_backend;
+    if (backend_ == 0) {
+        // 原生 Media Foundation 后端（fMP4 防崩丢档，硬件 H.264 优先）
+        if (!mf_->start(path, settings)) {
+            last_error_ = mf_->last_error();
+            return false;
+        }
+        current_path_ = mf_->current_path();
+        paused_ = false;
+        paused_duration_ = 0.0;
+        start_time_ = std::chrono::steady_clock::now();
+        pause_start_ = start_time_;
+        started_ = true;
+        return true;
+    }
 
     width_ = (UINT)settings.canvas_width;
     height_ = (UINT)settings.canvas_height;
@@ -316,9 +341,13 @@ bool Recorder::start(const wchar_t* path, const AppSettings& settings) {
 
 void Recorder::stop() {
     paused_ = false;
-    output_.stop();
-    for (int i = 0; i < 2; ++i) {
-        if (staging_[i]) { staging_[i]->Release(); staging_[i] = nullptr; }
+    if (backend_ == 0) {
+        mf_->stop();
+    } else {
+        output_.stop();
+        for (int i = 0; i < 2; ++i) {
+            if (staging_[i]) { staging_[i]->Release(); staging_[i] = nullptr; }
+        }
     }
     started_ = false;
     current_path_.clear();
@@ -328,7 +357,8 @@ void Recorder::pause() {
     if (!started_ || paused_) return;
     paused_ = true;
     pause_start_ = std::chrono::steady_clock::now();
-    output_.set_paused(true);
+    if (backend_ == 0) mf_->pause();
+    else output_.set_paused(true);
 }
 
 void Recorder::resume() {
@@ -339,7 +369,8 @@ void Recorder::resume() {
     first_frame_ = true;
     next_capture_ = std::chrono::steady_clock::now();
     last_audio_tp_ = next_capture_;
-    output_.set_paused(false);
+    if (backend_ == 0) mf_->resume();
+    else output_.set_paused(false);
 }
 
 void Recorder::toggle_pause() {
@@ -348,11 +379,13 @@ void Recorder::toggle_pause() {
 
 void Recorder::push_audio(const float* samples, size_t frames) {
     if (!started_ || paused_) return;
+    if (backend_ == 0) { mf_->push_audio(samples, frames); return; }
     output_.push_audio(samples, frames);
 }
 
 void Recorder::capture_frame(ID3D11DeviceContext* ctx, ID3D11Texture2D* scene_tex) {
     if (!started_ || paused_) return;   // 暂停期间不推视频
+    if (backend_ == 0) { mf_->capture_frame(ctx, scene_tex); return; }
 
     auto now = std::chrono::steady_clock::now();
 

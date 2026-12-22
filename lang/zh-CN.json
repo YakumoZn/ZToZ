@@ -406,5 +406,10 @@
   "stream.video_bitrate": "视频码率 (kbps)",
   "stream.audio_bitrate": "音频码率 (kbps)",
   "stream.hint": "分辨率/帧率/编码器沿用「输出」页；强制 2s 关键帧 + CBR 恒定码率",
-  "stream.locked": "推流中 - 配置已锁定"
+  "stream.locked": "推流中 - 配置已锁定",
+  "settings.record_backend": "录制后端",
+  "settings.record_backend_mf": "原生 Media Foundation（免 FFmpeg）",
+  "settings.record_backend_ffmpeg": "FFmpeg（兼容回退）",
+  "settings.record_bitrate": "录屏视频码率 (kbps)",
+  "settings.record_backend_hint": "原生模式采用分片 MP4 边录边写，异常退出时通常能保留已录片段"
 }

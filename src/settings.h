@@ -30,7 +30,9 @@ struct AppSettings {
     std::string rate_control = "CRF"; // CRF / CBR
     int crf = 20;
     int bitrate_kbps = 6000;
+    int record_video_bitrate_kbps = 8000;   // 原生 Media Foundation 录屏视频码率（kbps）
     std::string container = "mp4";    // mp4 / mkv
+    int recording_backend = 0;        // 0 = Media Foundation（默认，fMP4 防崩丢档），1 = FFmpeg 回退
 
     // 音频
     int audio_bitrate_kbps = 192;     // 128 / 192 / 320

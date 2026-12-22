@@ -72,7 +72,9 @@ bool load_settings(AppSettings& s, const wchar_t* path) {
     if (j.contains("rate_control"))       s.rate_control = j["rate_control"].get<std::string>();
     if (j.contains("crf"))                s.crf = j["crf"].get<int>();
     if (j.contains("bitrate_kbps"))       s.bitrate_kbps = j["bitrate_kbps"].get<int>();
+    s.record_video_bitrate_kbps = j.value("record_video_bitrate_kbps", 8000);
     if (j.contains("container"))          s.container = j["container"].get<std::string>();
+    s.recording_backend = j.value("recording_backend", 0);
     if (j.contains("audio_bitrate_kbps")) s.audio_bitrate_kbps = j["audio_bitrate_kbps"].get<int>();
     if (j.contains("enable_audio_recording")) s.enable_audio_recording = j["enable_audio_recording"].get<bool>();
     s.rtmp_url = j.value("rtmp_url", std::string(""));
@@ -104,7 +106,9 @@ bool save_settings(const AppSettings& s, const wchar_t* path) {
     j["rate_control"] = s.rate_control;
     j["crf"] = s.crf;
     j["bitrate_kbps"] = s.bitrate_kbps;
+    j["record_video_bitrate_kbps"] = s.record_video_bitrate_kbps;
     j["container"] = s.container;
+    j["recording_backend"] = s.recording_backend;
     j["audio_bitrate_kbps"] = s.audio_bitrate_kbps;
     j["enable_audio_recording"] = s.enable_audio_recording;
     j["rtmp_url"] = s.rtmp_url;

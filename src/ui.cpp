@@ -298,8 +298,10 @@ void build_controls_panel(Recorder& recorder, VcamOutput& vcam, Streamer& stream
 
     if (!recorder.recording()) {
         if (ImGui::Button(tr("rec.start"), ImVec2(-1.0f, 0.0f))) {
-            if (resolve_ffmpeg_path(settings.ffmpeg_path).empty()) {
-                st.show_ffmpeg_modal = true;   // 缺失 FFmpeg：拦截并打开引导弹窗
+            // 仅 FFmpeg 回退后端才校验 ffmpeg；原生 Media Foundation 免 FFmpeg 直录
+            if (settings.recording_backend == 1 && resolve_ffmpeg_path(settings.ffmpeg_path).empty()) {
+                st.show_ffmpeg_modal = true;
+                st.ffmpeg_modal_open_pending = true;   // 延迟到弹窗构建时 OpenPopup
             } else {
                 AppSettings eff = settings;
                 if (settings.follow_scene_resolution && scene) {
@@ -362,6 +364,7 @@ void build_controls_panel(Recorder& recorder, VcamOutput& vcam, Streamer& stream
             if (ImGui::Button(tr("stream.start"), ImVec2(-1.0f, 0.0f))) {
                 if (resolve_ffmpeg_path(settings.ffmpeg_path).empty()) {
                     st.show_ffmpeg_modal = true;   // 缺失 FFmpeg：复用引导弹窗
+                    st.ffmpeg_modal_open_pending = true;
                 } else if (settings.rtmp_url.empty()) {
                     snprintf(st.status_msg, sizeof(st.status_msg), "%s", tr("stream.err_no_url"));
                     st.status_msg_until = ImGui::GetTime() + 4.0;
@@ -817,6 +820,10 @@ static void build_rec_error_modal(UIState& st) {
 // ---- FFmpeg 缺失拦截弹窗 ----
 static void build_ffmpeg_missing_modal(UIState& st, AppSettings& settings) {
     if (!st.show_ffmpeg_modal) return;
+    if (st.ffmpeg_modal_open_pending) {
+        ImGui::OpenPopup("##FfmpegMissingModal");
+        st.ffmpeg_modal_open_pending = false;
+    }
     bool open = true;
     if (ImGui::BeginPopupModal("##FfmpegMissingModal", &open, ImGuiWindowFlags_AlwaysAutoResize)) {
         ImGui::TextColored(ImVec4(1.0f, 0.5f, 0.3f, 1.0f), "%s", tr("ffmpeg.not_found"));

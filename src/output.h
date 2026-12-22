@@ -97,9 +97,13 @@ private:
     std::deque<std::vector<float>> audio_q_;
 };
 
-// 录制器：双缓冲 D3D11 Staging 异步读回 + 固定节拍器（帧率来自设置）
+class MfRecorder;
+
+// 录制器：双缓冲 D3D11 Staging 异步读回 + 固定节拍器（帧率来自设置）。
+// recording_backend == 0 时走原生 Media Foundation（fMP4），== 1 走 FFmpeg 回退。
 class Recorder {
 public:
+    ~Recorder();
     bool init(ID3D11Device* dev);
     void shutdown();
     bool start(const wchar_t* path, const AppSettings& settings);
@@ -111,7 +115,7 @@ public:
     void capture_frame(ID3D11DeviceContext* ctx, ID3D11Texture2D* scene_tex);
     void push_audio(const float* samples, size_t frames);   // 外部统一混音后喂入（与推流共用 PCM）
     bool recording() const { return started_; }
-    uint64_t frame_count() const { return output_.frame_count(); }
+    uint64_t frame_count() const;   // 定义在 output.cpp（MfRecorder 完整类型处）
     float elapsed_seconds() const;
     const std::wstring& current_path() const { return current_path_; }
     const std::string& last_error() const { return last_error_; }
@@ -133,6 +137,8 @@ private:
     bool audio_on_ = false;          // 是否录制音频
     std::chrono::steady_clock::time_point last_audio_tp_{};  // 上次音频投喂时间
     std::wstring current_path_;
+    MfRecorder* mf_ = nullptr;          // 原生 MF 后端（recording_backend == 0）
+    int backend_ = 0;
 };
 
 // 录像目录（来自设置，空则默认 <exe_dir>/recordings）

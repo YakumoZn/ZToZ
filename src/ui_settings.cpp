@@ -151,6 +151,16 @@ void build_settings_modal(UIState& st, AppSettings& settings, Recorder& recorder
                                             scene->width, scene->height, scene->fps);
                 }
             } else if (st.settings_page == 2) {
+                // 录制后端 + 录屏码率（录屏中锁定）
+                if (recording) ImGui::BeginDisabled();
+                prop_cell(tr("settings.record_backend"));
+                const char* backends[] = { tr("settings.record_backend_mf"), tr("settings.record_backend_ffmpeg") };
+                int bidx = settings.recording_backend == 1 ? 1 : 0;
+                if (ImGui::Combo("##rbackend", &bidx, backends, 2)) settings.recording_backend = bidx;
+                SliderWithInputInt(tr("settings.record_bitrate"), &settings.record_video_bitrate_kbps, 2000, 50000);
+                ImGui::TextDisabled("%s", tr("settings.record_backend_hint"));
+                if (recording) ImGui::EndDisabled();
+
                 if (recording) {
                     ImGui::TextColored(ImVec4(1, 0.3f, 0.3f, 1), "%s", tr("settings.recording_locked"));
                 } else {
