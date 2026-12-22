@@ -13,7 +13,7 @@ struct Layer;         // 前置声明（scene.h）
 struct VisualParams;  // 前置声明（effect.h）
 
 // ---- 效果数据结构 ----
-enum class EffectType { Crop, ChromaKey, AudioGain, AudioGate, AudioCompressor, ColorCorrection, RoundedRect };
+enum class EffectType { Crop, ChromaKey, AudioGain, AudioGate, AudioCompressor, ColorCorrection, RoundedRect, Blur, ShapeMask, DropShadow };
 
 enum EffectTargetFlags : uint32_t {
     TargetVisual = 1u << 0,
@@ -75,6 +75,30 @@ struct RoundedRectEffectParams {
     float border_color[4] = {1.0f, 1.0f, 1.0f, 1.0f};
 };
 
+// Kawase 平滑模糊参数（多趟乒乓）
+struct BlurEffectParams {
+    float strength = 20.0f;         // 0 ~ 100（0 = 直通零开销）
+    bool  preserve_edges = true;    // 采样 UV 严格 clamp，防边缘渗黑
+};
+
+// 形状遮罩与软边羽化参数（单趟 SDF）
+struct ShapeMaskEffectParams {
+    int   shape = 1;                // 0=矩形 1=椭圆/圆形 2=圆角矩形 3=菱形
+    float feather = 0.05f;          // 0 ~ 0.5
+    float corner_radius = 0.15f;    // 0 ~ 0.5（仅圆角矩形）
+    float scale_x = 1.0f, scale_y = 1.0f;   // 0.05 ~ 1.5
+    float offset_x = 0.0f, offset_y = 0.0f; // -0.5 ~ 0.5
+    bool  invert = false;           // 反选遮罩
+};
+
+// 投影与外发光参数（偏移非零=投影，偏移为零=外发光；需对称边缘留白防截断）
+struct DropShadowEffectParams {
+    float color[3] = {0.0f, 0.0f, 0.0f};
+    float opacity = 0.6f;           // 0 ~ 1
+    float offset_x = 8.0f, offset_y = 8.0f;   // 像素，-100 ~ 100
+    float blur = 16.0f;             // 柔化扩散半径，0 ~ 64 px
+};
+
 // 单个效果实例
 struct LayerEffect {
     uint64_t instance_id = 0;
@@ -87,6 +111,9 @@ struct LayerEffect {
     CompressorEffectParams compressor;
     ColorCorrectionEffectParams color_correction;
     RoundedRectEffectParams rounded_rect;
+    BlurEffectParams blur;
+    ShapeMaskEffectParams shape_mask;
+    DropShadowEffectParams drop_shadow;
 };
 
 // 音频 DSP 内部运行状态（按 instance_id 存放在音频引擎侧；音频线程独占，严禁在 LayerEffect 上修改）

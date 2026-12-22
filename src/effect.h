@@ -23,6 +23,22 @@ struct VisualParams {
     float radius_px = 24.0f, feather_px = 1.0f, border_width_px = 0.0f;
     float border_color[4] = {1.0f, 1.0f, 1.0f, 1.0f};
     float rect_size[2] = {0.0f, 0.0f};
+    // 形状遮罩（单趟 SDF，预乘 color *= mask_alpha）
+    bool mask_enabled = false;
+    int  mask_shape = 1;               // 0=rect 1=ellipse 2=rounded rect 3=diamond
+    float mask_feather = 0.05f, mask_corner_radius = 0.15f;
+    float mask_scale_x = 1.0f, mask_scale_y = 1.0f;
+    float mask_offset_x = 0.0f, mask_offset_y = 0.0f;
+    bool  mask_invert = false;
+    // 多趟效果标记（由 compositor 消费，不走单趟着色器）
+    bool  blur_enabled = false;
+    float blur_strength = 20.0f;
+    bool  blur_preserve_edges = true;
+    bool  shadow_enabled = false;
+    float shadow_color[3] = {0.0f, 0.0f, 0.0f};
+    float shadow_opacity = 0.6f;
+    float shadow_offset_x = 8.0f, shadow_offset_y = 8.0f;
+    float shadow_blur = 16.0f;
 };
 
 // 默认 effect：World * ViewProj + image 采样，单 Pass 内联 opacity / crop / chroma。

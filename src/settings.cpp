@@ -75,6 +75,11 @@ bool load_settings(AppSettings& s, const wchar_t* path) {
     if (j.contains("container"))          s.container = j["container"].get<std::string>();
     if (j.contains("audio_bitrate_kbps")) s.audio_bitrate_kbps = j["audio_bitrate_kbps"].get<int>();
     if (j.contains("enable_audio_recording")) s.enable_audio_recording = j["enable_audio_recording"].get<bool>();
+    s.rtmp_url = j.value("rtmp_url", std::string(""));
+    s.rtmp_key = j.value("rtmp_key", std::string(""));
+    s.stream_video_bitrate_kbps = j.value("stream_video_bitrate_kbps", 6000);
+    s.stream_audio_bitrate_kbps = j.value("stream_audio_bitrate_kbps", 160);
+    s.stream_preset_index = j.value("stream_preset_index", 0);
     if (j.contains("ui_bottom_h"))        s.ui_bottom_h = j["ui_bottom_h"].get<float>();
     if (j.contains("ui_props_w"))         s.ui_props_w = j["ui_props_w"].get<float>();
     if (j.contains("ui_scenes_w"))        s.ui_scenes_w = j["ui_scenes_w"].get<float>();
@@ -102,6 +107,11 @@ bool save_settings(const AppSettings& s, const wchar_t* path) {
     j["container"] = s.container;
     j["audio_bitrate_kbps"] = s.audio_bitrate_kbps;
     j["enable_audio_recording"] = s.enable_audio_recording;
+    j["rtmp_url"] = s.rtmp_url;
+    j["rtmp_key"] = s.rtmp_key;
+    j["stream_video_bitrate_kbps"] = s.stream_video_bitrate_kbps;
+    j["stream_audio_bitrate_kbps"] = s.stream_audio_bitrate_kbps;
+    j["stream_preset_index"] = s.stream_preset_index;
     j["ui_bottom_h"] = s.ui_bottom_h;
     j["ui_props_w"] = s.ui_props_w;
     j["ui_scenes_w"] = s.ui_scenes_w;

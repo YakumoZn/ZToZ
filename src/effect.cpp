@@ -28,6 +28,12 @@ cbuffer PerObject : register(b0) {
     float4 RoundedParams;
     float4 BorderColor;
     float4 RectSize;
+    int MaskEnabled;
+    int MaskShape;
+    int MaskInvert;
+    float _pad1;
+    float4 MaskParams;
+    float4 MaskOffset;
 }
 Texture2D    image : register(t0);
 SamplerState imageSampler : register(s0);
@@ -111,6 +117,33 @@ float4 PSMain(VSOut i) : SV_TARGET {
         color.a *= mask;
     }
 
+    if (MaskEnabled != 0) {
+        float rw = max(RectSize.x, 1.0), rh = max(RectSize.y, 1.0);
+        float2 p = (i.uv - 0.5) * float2(rw, rh);
+        p -= float2(MaskOffset.x * rw, MaskOffset.y * rh);
+        float hw = rw * 0.5 * MaskParams.z;
+        float hh = rh * 0.5 * MaskParams.w;
+        float dist;
+        if (MaskShape == 0) {
+            dist = -1e6;
+        } else if (MaskShape == 1) {
+            float2 q = p / float2(hw, hh);
+            dist = (length(q) - 1.0) * min(hw, hh);
+        } else if (MaskShape == 2) {
+            float rad = MaskParams.y * min(rw, rh);
+            float2 half = float2(hw, hh);
+            float2 q = abs(p) - (half - rad);
+            dist = length(max(q, 0.0)) - rad + min(max(q.x, q.y), 0.0);
+        } else {
+            float2 q = abs(p) / float2(hw, hh);
+            dist = (q.x + q.y - 1.0) * min(hw, hh);
+        }
+        float fp = MaskParams.x * min(rw, rh);
+        float m = 1.0 - smoothstep(-fp, fp, dist);
+        if (MaskInvert != 0) m = 1.0 - m;
+        color *= m;
+    }
+
     color.a *= saturate(Opacity);
     color.rgb *= color.a;
     return color;
@@ -137,6 +170,12 @@ struct alignas(16) PerObjectCB {
     DirectX::XMFLOAT4 RoundedParams;  // 16
     DirectX::XMFLOAT4 BorderColor;    // 16
     DirectX::XMFLOAT4 RectSize;       // 16
+    int MaskEnabled;                  // 4
+    int MaskShape;                    // 4
+    int MaskInvert;                   // 4
+    float pad1;                       // 4
+    DirectX::XMFLOAT4 MaskParams;     // 16
+    DirectX::XMFLOAT4 MaskOffset;     // 16
 };
 static_assert(sizeof(PerObjectCB) % 16 == 0, "PerObjectCB must be 16-byte aligned");
 
@@ -235,6 +274,12 @@ void Effect::apply(ID3D11DeviceContext* ctx,
     cb.RoundedParams = DirectX::XMFLOAT4(p.radius_px, p.feather_px, p.border_width_px, 0.0f);
     cb.BorderColor = DirectX::XMFLOAT4(p.border_color[0], p.border_color[1], p.border_color[2], p.border_color[3]);
     cb.RectSize = DirectX::XMFLOAT4(p.rect_size[0], p.rect_size[1], 0.0f, 0.0f);
+    cb.MaskEnabled = p.mask_enabled ? 1 : 0;
+    cb.MaskShape = p.mask_shape;
+    cb.MaskInvert = p.mask_invert ? 1 : 0;
+    cb.pad1 = 0.0f;
+    cb.MaskParams = DirectX::XMFLOAT4(p.mask_feather, p.mask_corner_radius, p.mask_scale_x, p.mask_scale_y);
+    cb.MaskOffset = DirectX::XMFLOAT4(p.mask_offset_x, p.mask_offset_y, 0.0f, 0.0f);
     ctx->UpdateSubresource(cb_, 0, nullptr, &cb, 0, 0);
     ctx->PSSetShaderResources(0, 1, &srv);
 }

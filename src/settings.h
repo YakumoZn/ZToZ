@@ -36,6 +36,13 @@ struct AppSettings {
     int audio_bitrate_kbps = 192;     // 128 / 192 / 320
     bool enable_audio_recording = true;
 
+    // RTMP 推流（仅存本机 settings.json，严禁写入 .z2z 工程）
+    std::string rtmp_url;             // 推流服务器地址，如 rtmp://live.twitch.tv/app/
+    std::string rtmp_key;             // 推流码（敏感，日志/界面一律掩码）
+    int stream_video_bitrate_kbps = 6000;
+    int stream_audio_bitrate_kbps = 160;
+    int stream_preset_index = 0;      // 预留：自定义 / B站 / Twitch / YouTube
+
     // UI 布局（像素，拖拽分割条持久化）
     float ui_bottom_h = 220.0f;       // 底部工作区高度
     float ui_props_w = 320.0f;        // 属性栏宽度（右列）

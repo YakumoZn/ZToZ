@@ -108,10 +108,8 @@ public:
     void resume();
     void toggle_pause();
     bool paused() const { return paused_; }
-    void capture_frame(ID3D11DeviceContext* ctx, ID3D11Texture2D* scene_tex,
-                       class AudioMixer* mixer, const class Scene* scene,
-                       const class SceneCollection* collection,
-                       const struct ScreenToWorldZ0& z0);
+    void capture_frame(ID3D11DeviceContext* ctx, ID3D11Texture2D* scene_tex);
+    void push_audio(const float* samples, size_t frames);   // 外部统一混音后喂入（与推流共用 PCM）
     bool recording() const { return started_; }
     uint64_t frame_count() const { return output_.frame_count(); }
     float elapsed_seconds() const;

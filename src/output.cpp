@@ -346,25 +346,15 @@ void Recorder::toggle_pause() {
     if (paused_) resume(); else pause();
 }
 
-void Recorder::capture_frame(ID3D11DeviceContext* ctx, ID3D11Texture2D* scene_tex,
-                             AudioMixer* mixer, const Scene* scene,
-                             const SceneCollection* collection, const ScreenToWorldZ0& z0) {
-    if (!started_ || paused_) return;   // 暂停期间不推视频/音频
+void Recorder::push_audio(const float* samples, size_t frames) {
+    if (!started_ || paused_) return;
+    output_.push_audio(samples, frames);
+}
+
+void Recorder::capture_frame(ID3D11DeviceContext* ctx, ID3D11Texture2D* scene_tex) {
+    if (!started_ || paused_) return;   // 暂停期间不推视频
 
     auto now = std::chrono::steady_clock::now();
-
-    // 音频：按真实时间持续投喂，与视频帧入队解耦（48kHz 连续流，静音也投喂）
-    if (audio_on_ && mixer && scene) {
-        double aelapsed = std::chrono::duration<double>(now - last_audio_tp_).count();
-        size_t af = (size_t)(aelapsed * 48000.0);
-        if (af > 0) {
-            std::vector<float> abuf(af * 2);
-            mixer->mix(scene, collection, z0, af, abuf.data(), nullptr);
-            output_.push_audio(abuf.data(), af);
-            last_audio_tp_ += std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                std::chrono::duration<double>((double)af / 48000.0));
-        }
-    }
 
     // 固定节拍器：高刷屏下只在 1/fps 时间片捕获视频
     if (now < next_capture_) return;

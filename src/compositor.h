@@ -35,6 +35,27 @@ private:
     void ensure_nested_rt(ID3D11Device* dev, SceneId id, int w, int h);
     void release_nested();
 
+    // ---- 多趟后处理（Kawase 模糊 / 投影）乒乓 RT ----
+    struct PostRT {
+        ID3D11Texture2D* tex = nullptr;
+        ID3D11RenderTargetView* rtv = nullptr;
+        ID3D11ShaderResourceView* srv = nullptr;
+    };
+    bool init_post_fx(ID3D11Device* dev);
+    void shutdown_post_fx();
+    void ensure_post_rt(ID3D11Device* dev, UINT w, UINT h);
+    void post_fullscreen_pass(ID3D11DeviceContext* ctx, ID3D11RenderTargetView* rtv,
+                              ID3D11PixelShader* ps,
+                              ID3D11ShaderResourceView* srv0, ID3D11ShaderResourceView* srv1,
+                              const DirectX::XMFLOAT4& c0, const DirectX::XMFLOAT4& c1,
+                              const DirectX::XMFLOAT4& c2, const DirectX::XMFLOAT4& c3);
+    // 处理带模糊/投影的图层（含投影对称留白防截断），返回 true 表示已绘制
+    bool draw_layer_posted(ID3D11DeviceContext* ctx, ID3D11RenderTargetView* rtv,
+                           Scene& scene, const std::shared_ptr<Layer>& l,
+                           ID3D11ShaderResourceView* srv, const DirectX::XMMATRIX& viewProj,
+                           bool is_2d, const VisualParams& p,
+                           float width, float height, const ScreenToWorldZ0& z0);
+
     Effect effect_;
     ID3D11Device* dev_ = nullptr;
 
@@ -48,6 +69,20 @@ private:
 
     std::unordered_map<SceneId, NestedRT> nested_;          // 嵌套合成离屏 RT 缓存
     std::unordered_set<SceneId> rendered_;                  // 本帧已渲染的嵌套场景（去重）
+
+    // 后处理资源
+    PostRT post_[3];   // 0=内容 1=乒乓 2=阴影（Kawase 乒乓复用）
+    UINT post_w_ = 0, post_h_ = 0;
+    ID3D11VertexShader* post_vs_full_ = nullptr;  // 全屏（模糊/阴影生成）
+    ID3D11VertexShader* post_vs_quad_ = nullptr;  // 定位四边形（合成回场景）
+    ID3D11PixelShader*  post_ps_blit_ = nullptr;
+    ID3D11PixelShader*  post_ps_blur_ = nullptr;
+    ID3D11PixelShader*  post_ps_shadow_gen_ = nullptr;
+    ID3D11PixelShader*  post_ps_shadow_blur_h_ = nullptr;
+    ID3D11PixelShader*  post_ps_shadow_blur_v_ = nullptr;
+    ID3D11PixelShader*  post_ps_shadow_comp_ = nullptr;
+    ID3D11Buffer*       post_cb_ = nullptr;
+    ID3D11SamplerState* post_sampler_ = nullptr;
 };
 
 } // namespace z2z

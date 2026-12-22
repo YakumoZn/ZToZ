@@ -87,6 +87,7 @@ struct CompositionCommand {
     CompressorEffectParams compressor_params;
     ColorCorrectionEffectParams color_correction_params;
     RoundedRectEffectParams rounded_rect_params;
+    LayerEffect effect_data;        // UpdateLayerEffect 完整快照（含未来所有效果参数，彻底告别漏接）
 };
 
 class CompositionCommandQueue {

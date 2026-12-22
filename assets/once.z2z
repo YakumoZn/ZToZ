@@ -2,8 +2,15 @@
   "active_scene": 0,
   "scenes": [
     {
+      "bg_color": [
+        0.10000000149011612,
+        0.10000000149011612,
+        0.11999999731779099,
+        1.0
+      ],
       "camera": {
         "fov": 60.0,
+        "parent_id": 0,
         "position": [
           0.0,
           0.0,
@@ -15,6 +22,9 @@
           0.0
         ]
       },
+      "fps": 60,
+      "height": 1080,
+      "id": 1,
       "layers": [
         {
           "anchor_point": [
@@ -23,112 +33,31 @@
             0.0
           ],
           "anchor_to_world": false,
-          "h": 226.0,
-          "init_3d": true,
-          "is_3d": false,
-          "name": "Z2z.png",
-          "position": [
-            -3.9291892051696777,
-            1.7081559896469116,
-            0.0
-          ],
-          "rot": 0.0,
-          "rotation": [
-            0.0,
-            0.0,
-            0.0
-          ],
-          "scale": [
-            2.405626058578491,
-            2.3571906089782715,
-            1.0
-          ],
-          "source_file": "assets/Z2z.png",
-          "source_name": "Z2z.png",
-          "visible": true,
-          "w": 226.0,
-          "x": -1.4232865571975708,
-          "y": -1.422981858253479
-        },
-        {
-          "anchor_point": [
-            0.0,
-            0.0,
-            0.0
-          ],
-          "anchor_to_world": false,
-          "h": 100.0,
-          "init_3d": true,
-          "is_3d": true,
-          "name": "Desktop Plane A",
-          "position": [
-            0.0,
-            0.0,
-            -2.950000047683716
-          ],
-          "rot": 0.0,
-          "rotation": [
-            0.0,
-            0.0,
-            0.0
-          ],
-          "scale": [
-            3.0,
-            2.0,
-            1.0
-          ],
-          "source_file": "",
-          "source_name": "Desktop",
-          "visible": true,
-          "w": 100.0,
-          "x": 0.0,
-          "y": 0.0
-        },
-        {
-          "anchor_point": [
-            0.0,
-            0.0,
-            0.0
-          ],
-          "anchor_to_world": false,
-          "h": 100.0,
-          "init_3d": true,
-          "is_3d": true,
-          "name": "Orange checker B",
-          "position": [
-            0.0,
-            -1.75,
-            -2.25
-          ],
-          "rot": 0.0,
-          "rotation": [
-            95.0,
-            0.0,
-            0.0
-          ],
-          "scale": [
-            3.200000047683716,
-            3.2300000190734863,
-            1.0666667222976685
-          ],
-          "source_file": "",
-          "source_name": "Orange checker",
-          "visible": true,
-          "w": 100.0,
-          "x": 0.0,
-          "y": 0.0
-        },
-        {
-          "anchor_point": [
-            0.0,
-            0.0,
-            0.0
-          ],
-          "anchor_to_world": false,
+          "audio_device_id": "",
+          "audio_kind": 0,
+          "audio_max_dist": 15.0,
+          "audio_muted": false,
+          "audio_ref_dist": 2.0,
+          "audio_volume": 1.0,
+          "effects": [],
           "h": 200.0,
+          "id": 4,
           "init_3d": true,
           "is_3d": false,
+          "is_audio": false,
+          "is_browser": false,
+          "is_comp": false,
+          "is_game": false,
+          "is_media": false,
+          "is_null": false,
+          "is_solid": false,
+          "is_text": false,
+          "is_window": false,
+          "locked": false,
           "name": "Green mask",
+          "nested_scene_id": 0,
+          "opacity": 1.0,
+          "parent_id": 0,
           "position": [
             0.0,
             0.0,
@@ -145,15 +74,205 @@
             1.6037507057189941,
             1.0
           ],
+          "solid_color": [
+            1.0,
+            1.0,
+            1.0,
+            1.0
+          ],
           "source_file": "",
           "source_name": "Green mask",
           "visible": true,
           "w": 400.0,
           "x": 440.0,
           "y": 260.0
+        },
+        {
+          "anchor_point": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "anchor_to_world": false,
+          "audio_device_id": "",
+          "audio_kind": 0,
+          "audio_max_dist": 15.0,
+          "audio_muted": false,
+          "audio_ref_dist": 2.0,
+          "audio_volume": 1.0,
+          "effects": [],
+          "h": 100.0,
+          "id": 3,
+          "init_3d": true,
+          "is_3d": true,
+          "is_audio": false,
+          "is_browser": false,
+          "is_comp": false,
+          "is_game": false,
+          "is_media": false,
+          "is_null": false,
+          "is_solid": false,
+          "is_text": false,
+          "is_window": false,
+          "locked": false,
+          "name": "Orange checker B",
+          "nested_scene_id": 0,
+          "opacity": 1.0,
+          "parent_id": 0,
+          "position": [
+            0.0,
+            -1.75,
+            -2.25
+          ],
+          "rot": 0.0,
+          "rotation": [
+            95.0,
+            0.0,
+            0.0
+          ],
+          "scale": [
+            3.200000047683716,
+            3.2300000190734863,
+            1.0666667222976685
+          ],
+          "solid_color": [
+            1.0,
+            1.0,
+            1.0,
+            1.0
+          ],
+          "source_file": "",
+          "source_name": "Orange checker",
+          "visible": true,
+          "w": 100.0,
+          "x": 0.0,
+          "y": 0.0
+        },
+        {
+          "anchor_point": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "anchor_to_world": false,
+          "audio_device_id": "",
+          "audio_kind": 0,
+          "audio_max_dist": 15.0,
+          "audio_muted": false,
+          "audio_ref_dist": 2.0,
+          "audio_volume": 1.0,
+          "effects": [],
+          "h": 100.0,
+          "id": 2,
+          "init_3d": true,
+          "is_3d": true,
+          "is_audio": false,
+          "is_browser": false,
+          "is_comp": false,
+          "is_game": false,
+          "is_media": false,
+          "is_null": false,
+          "is_solid": false,
+          "is_text": false,
+          "is_window": false,
+          "locked": false,
+          "name": "Desktop Plane A",
+          "nested_scene_id": 0,
+          "opacity": 1.0,
+          "parent_id": 0,
+          "position": [
+            0.0,
+            0.0,
+            -2.950000047683716
+          ],
+          "rot": 0.0,
+          "rotation": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "scale": [
+            3.0,
+            2.0,
+            1.0
+          ],
+          "solid_color": [
+            1.0,
+            1.0,
+            1.0,
+            1.0
+          ],
+          "source_file": "",
+          "source_name": "Desktop",
+          "visible": true,
+          "w": 100.0,
+          "x": 0.0,
+          "y": 0.0
+        },
+        {
+          "anchor_point": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "anchor_to_world": false,
+          "audio_device_id": "",
+          "audio_kind": 0,
+          "audio_max_dist": 15.0,
+          "audio_muted": false,
+          "audio_ref_dist": 2.0,
+          "audio_volume": 1.0,
+          "effects": [],
+          "h": 226.0,
+          "id": 1,
+          "init_3d": true,
+          "is_3d": false,
+          "is_audio": false,
+          "is_browser": false,
+          "is_comp": false,
+          "is_game": false,
+          "is_media": false,
+          "is_null": false,
+          "is_solid": false,
+          "is_text": false,
+          "is_window": false,
+          "locked": false,
+          "name": "Z2z.png",
+          "nested_scene_id": 0,
+          "opacity": 1.0,
+          "parent_id": 0,
+          "position": [
+            -3.9291892051696777,
+            1.7081559896469116,
+            0.0
+          ],
+          "rot": 0.0,
+          "rotation": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "scale": [
+            2.405626058578491,
+            2.3571906089782715,
+            1.0
+          ],
+          "solid_color": [
+            1.0,
+            1.0,
+            1.0,
+            1.0
+          ],
+          "source_file": "assets/Z2z.png",
+          "source_name": "Z2z.png",
+          "visible": true,
+          "w": 226.0,
+          "x": -1.4232865571975708,
+          "y": -1.422981858253479
         }
       ],
-      "name": "Scene"
+      "name": "Scene",
+      "width": 1920
     }
   ],
   "version": 2

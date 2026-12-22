@@ -1,12 +1,18 @@
+#define NOMINMAX
 #include "compositor.h"
 #include "text_source.h"
 #include "media_source.h"
 #include "browser_source.h"
 #include "window_capture.h"
 #include "game_capture.h"
+#include <d3dcompiler.h>
 #include <algorithm>
 #include <cstdint>
+#include <cmath>
+#include <cstring>
+#include <cstdio>
 #include <unordered_map>
+#pragma comment(lib, "d3dcompiler.lib")
 
 namespace z2z {
 
@@ -60,6 +66,141 @@ static VisualParams make_visual_params(const std::shared_ptr<Layer>& l, bool y_f
     return p;
 }
 
+// ---- 后处理着色器（Kawase 模糊 / 投影生成与合成 / 直通合成），预乘 Alpha 全流程 ----
+static const char* kPostHLSL = R"(
+cbuffer PostCB : register(b0) {
+    row_major float4x4 ViewProj;
+    row_major float4x4 World;
+    float4 C0;   // texel.xy, kawase_offset, sigma
+    float4 C1;   // shadow rgb, shadow_opacity
+    float4 C2;   // shadow_offset_px.xy, step_px, 0
+    float4 C3;   // uv_max.xy, 0, 0
+}
+Texture2D    tex0 : register(t0);
+Texture2D    tex1 : register(t1);
+SamplerState samp : register(s0);
+
+struct VSIn  { float3 pos : POSITION; float2 uv : TEXCOORD0; };
+struct VSOut { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+
+VSOut VSFull(VSIn v) {
+    VSOut o;
+    o.pos = float4(v.pos.xy * 2.0, 0.0, 1.0);
+    // D3D11 规范：屏幕顶部 pos.y=+1 → uv.y=0；底部 pos.y=-1 → uv.y=1。
+    // 修正 Y 方向，保证单趟/多趟乒乓输出恒为正立，绝不上下翻转。
+    o.uv = float2(v.uv.x, 1.0 - v.uv.y);
+    return o;
+}
+VSOut VSQuad(VSIn v) {
+    VSOut o;
+    o.pos = mul(mul(float4(v.pos, 1.0), World), ViewProj);
+    o.uv = v.uv;
+    return o;
+}
+
+float4 PSBlit(VSOut i) : SV_TARGET { return tex0.Sample(samp, i.uv); }
+
+float4 PSBlur(VSOut i) : SV_TARGET {
+    float2 off = C0.xy * C0.z;
+    float4 c = 0.0;
+    c += tex0.Sample(samp, i.uv + float2(off.x * 1.5, off.y * 0.5));
+    c += tex0.Sample(samp, i.uv - float2(off.x * 1.5, off.y * 0.5));
+    c += tex0.Sample(samp, i.uv + float2(off.x * 0.5, off.y * 1.5));
+    c += tex0.Sample(samp, i.uv - float2(off.x * 0.5, off.y * 1.5));
+    return c * 0.25;
+}
+
+// 阴影 Alpha 生成：偏移采样 + 显式有效区域判断（杜绝 CLAMP 锁边）
+float4 PSShadowGen(VSOut i) : SV_TARGET {
+    float2 uv = i.uv - C2.xy * C0.xy;
+    if (uv.x < 0.0 || uv.y < 0.0 || uv.x > C3.x || uv.y > C3.y) return float4(0.0, 0.0, 0.0, 0.0);
+    float a = tex0.Sample(samp, uv).a;
+    return float4(0.0, 0.0, 0.0, a);
+}
+
+// 可分离高斯：水平（仅 Alpha，49 tap，3-sigma 归零，显式边界判断）
+float4 PSShadowBlurH(VSOut i) : SV_TARGET {
+    float step_uv = C2.z * C0.x;
+    float sigma = C0.w;
+    float sum = 0.0, wsum = 0.0;
+    for (int k = -24; k <= 24; ++k) {
+        float d = (float)k * C2.z;
+        float w = exp(-0.5 * (d * d) / (sigma * sigma));
+        float2 uv = i.uv + float2((float)k * step_uv, 0.0);
+        if (uv.x >= 0.0 && uv.y >= 0.0 && uv.x <= C3.x && uv.y <= C3.y) {
+            sum += tex0.Sample(samp, uv).a * w;
+            wsum += w;
+        }
+    }
+    float a = (wsum > 1e-6) ? (sum / wsum) : 0.0;
+    return float4(0.0, 0.0, 0.0, a);
+}
+
+// 可分离高斯：垂直
+float4 PSShadowBlurV(VSOut i) : SV_TARGET {
+    float step_uv = C2.z * C0.y;
+    float sigma = C0.w;
+    float sum = 0.0, wsum = 0.0;
+    for (int k = -24; k <= 24; ++k) {
+        float d = (float)k * C2.z;
+        float w = exp(-0.5 * (d * d) / (sigma * sigma));
+        float2 uv = i.uv + float2(0.0, (float)k * step_uv);
+        if (uv.x >= 0.0 && uv.y >= 0.0 && uv.x <= C3.x && uv.y <= C3.y) {
+            sum += tex0.Sample(samp, uv).a * w;
+            wsum += w;
+        }
+    }
+    float a = (wsum > 1e-6) ? (sum / wsum) : 0.0;
+    return float4(0.0, 0.0, 0.0, a);
+}
+
+// 合成：预乘 SrcOver，src + sh*(1-src.a)
+float4 PSShadowComp(VSOut i) : SV_TARGET {
+    float4 src = tex0.Sample(samp, i.uv);
+    float sa = tex1.Sample(samp, i.uv).a;
+    float a = saturate(sa * C1.w);
+    float4 sh = float4(C1.rgb * a, a);
+    return src + sh * (1.0 - src.a);
+}
+)";
+
+struct alignas(16) PostCB {
+    DirectX::XMMATRIX ViewProj;
+    DirectX::XMMATRIX World;
+    DirectX::XMFLOAT4 c0;
+    DirectX::XMFLOAT4 c1;
+    DirectX::XMFLOAT4 c2;
+    DirectX::XMFLOAT4 c3;
+};
+static_assert(sizeof(PostCB) % 16 == 0, "PostCB must be 16-byte aligned");
+
+// 由 strength 映射 1~5 趟 Kawase（0 = 直通）
+static int blur_passes(float strength) {
+    if (strength <= 0.0f) return 0;
+    if (strength < 20.0f) return 1;
+    if (strength < 40.0f) return 2;
+    if (strength < 60.0f) return 3;
+    if (strength < 80.0f) return 4;
+    return 5;
+}
+
+// 计算单位四边形经 world*viewProj 后的屏幕 AABB（像素）
+static void compute_quad_aabb(const XMMATRIX& world, const XMMATRIX& viewProj,
+                              float width, float height, float& minx, float& miny, float& maxx, float& maxy) {
+    minx = miny = 1e30f; maxx = maxy = -1e30f;
+    const float corners[4][2] = { {-0.5f, -0.5f}, {0.5f, -0.5f}, {-0.5f, 0.5f}, {0.5f, 0.5f} };
+    for (int i = 0; i < 4; ++i) {
+        XMVECTOR p = XMVectorSet(corners[i][0], corners[i][1], 0.0f, 1.0f);
+        p = XMVector3TransformCoord(p, world);
+        p = XMVector3TransformCoord(p, viewProj);
+        XMFLOAT3 c; XMStoreFloat3(&c, p);
+        const float px = (c.x * 0.5f + 0.5f) * width;
+        const float py = (0.5f - c.y * 0.5f) * height;
+        if (px < minx) minx = px; if (px > maxx) maxx = px;
+        if (py < miny) miny = py; if (py > maxy) maxy = py;
+    }
+}
+
 bool Compositor::init(ID3D11Device* dev) {
     dev_ = dev;
     if (!effect_.init(dev)) return false;
@@ -92,11 +233,14 @@ bool Compositor::init(ID3D11Device* dev) {
     dd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
     dev->CreateDepthStencilState(&dd, &depth_);
 
+    if (!init_post_fx(dev)) return false;
+
     return true;
 }
 
 void Compositor::shutdown() {
     release_nested();
+    shutdown_post_fx();
     if (depth_)  depth_->Release();
     if (blend_)  blend_->Release();
     if (raster_) raster_->Release();
@@ -276,8 +420,13 @@ void Compositor::render_scene(ID3D11DeviceContext* ctx, ID3D11RenderTargetView* 
             ID3D11ShaderResourceView* srv = l->is_comp ? comp_srv[l->id] : src_srv[l->source.get()];
             if (!l->visible || !srv) continue;
             ctx->IASetVertexBuffers(0, 1, &vb2d_, &stride, &offset);
-            effect_.apply(ctx, ortho, l->screen_matrix_with_parent(&scene), srv, make_visual_params(l, false));
-            ctx->DrawIndexed(6, 0, 0);
+            VisualParams vp = make_visual_params(l, false);
+            if (vp.blur_enabled || vp.shadow_enabled)
+                draw_layer_posted(ctx, rtv, scene, l, srv, ortho, true, vp, width, height, z0);
+            else {
+                effect_.apply(ctx, ortho, l->screen_matrix_with_parent(&scene), srv, vp);
+                ctx->DrawIndexed(6, 0, 0);
+            }
 
         } else { // Group3D：is_3d 与 anchor_to_world 混合，按几何中心深度排序
             std::vector<std::shared_ptr<Layer>> group = seg.group;
@@ -293,13 +442,264 @@ void Compositor::render_scene(ID3D11DeviceContext* ctx, ID3D11RenderTargetView* 
                 ID3D11ShaderResourceView* srv = l->is_comp ? comp_srv[l->id] : src_srv[l->source.get()];
                 if (!l->visible || !srv) continue;
                 XMMATRIX world = l->world_matrix_with_parent(&scene, z0);
-                effect_.apply(ctx, viewProj, world, srv, make_visual_params(l, true));
-                ctx->DrawIndexed(6, 0, 0);
+                VisualParams vp = make_visual_params(l, true);
+                if (vp.blur_enabled || vp.shadow_enabled)
+                    draw_layer_posted(ctx, rtv, scene, l, srv, viewProj, false, vp, width, height, z0);
+                else {
+                    effect_.apply(ctx, viewProj, world, srv, vp);
+                    ctx->DrawIndexed(6, 0, 0);
+                }
             }
         }
     }
 
     for (auto* s : active_sources) s->end_read();
+}
+
+bool Compositor::init_post_fx(ID3D11Device* dev) {
+    ID3DBlob* vsfull = nullptr, * vsquad = nullptr, * psblit = nullptr, * psblur = nullptr;
+    ID3DBlob* pssg = nullptr, * pssh = nullptr, * pssv = nullptr, * pssc = nullptr, * err = nullptr;
+    auto compile = [&](const char* entry, const char* target, ID3DBlob** out) -> bool {
+        HRESULT hr = D3DCompile(kPostHLSL, (SIZE_T)strlen(kPostHLSL), nullptr, nullptr, nullptr,
+                                entry, target, 0, 0, out, &err);
+        if (FAILED(hr)) {
+            if (err) { std::fprintf(stderr, "[compositor] %s compile failed: %s\n", entry, (const char*)err->GetBufferPointer()); err->Release(); }
+            return false;
+        }
+        return true;
+    };
+    if (!compile("VSFull", "vs_4_0", &vsfull)) return false;
+    if (!compile("VSQuad", "vs_4_0", &vsquad)) return false;
+    if (!compile("PSBlit", "ps_4_0", &psblit)) return false;
+    if (!compile("PSBlur", "ps_4_0", &psblur)) return false;
+    if (!compile("PSShadowGen", "ps_4_0", &pssg)) return false;
+    if (!compile("PSShadowBlurH", "ps_4_0", &pssh)) return false;
+    if (!compile("PSShadowBlurV", "ps_4_0", &pssv)) return false;
+    if (!compile("PSShadowComp", "ps_4_0", &pssc)) return false;
+
+    dev->CreateVertexShader(vsfull->GetBufferPointer(), vsfull->GetBufferSize(), nullptr, &post_vs_full_);
+    dev->CreateVertexShader(vsquad->GetBufferPointer(), vsquad->GetBufferSize(), nullptr, &post_vs_quad_);
+    dev->CreatePixelShader(psblit->GetBufferPointer(), psblit->GetBufferSize(), nullptr, &post_ps_blit_);
+    dev->CreatePixelShader(psblur->GetBufferPointer(), psblur->GetBufferSize(), nullptr, &post_ps_blur_);
+    dev->CreatePixelShader(pssg->GetBufferPointer(), pssg->GetBufferSize(), nullptr, &post_ps_shadow_gen_);
+    dev->CreatePixelShader(pssh->GetBufferPointer(), pssh->GetBufferSize(), nullptr, &post_ps_shadow_blur_h_);
+    dev->CreatePixelShader(pssv->GetBufferPointer(), pssv->GetBufferSize(), nullptr, &post_ps_shadow_blur_v_);
+    dev->CreatePixelShader(pssc->GetBufferPointer(), pssc->GetBufferSize(), nullptr, &post_ps_shadow_comp_);
+    vsfull->Release(); vsquad->Release(); psblit->Release(); psblur->Release();
+    pssg->Release(); pssh->Release(); pssv->Release(); pssc->Release();
+
+    D3D11_BUFFER_DESC bd{};
+    bd.ByteWidth = sizeof(PostCB);
+    bd.Usage = D3D11_USAGE_DEFAULT;
+    bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    dev->CreateBuffer(&bd, nullptr, &post_cb_);
+
+    D3D11_SAMPLER_DESC sd{};
+    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    dev->CreateSamplerState(&sd, &post_sampler_);
+    return true;
+}
+
+void Compositor::shutdown_post_fx() {
+    if (post_sampler_) post_sampler_->Release();
+    if (post_cb_) post_cb_->Release();
+    if (post_ps_shadow_comp_) post_ps_shadow_comp_->Release();
+    if (post_ps_shadow_blur_v_) post_ps_shadow_blur_v_->Release();
+    if (post_ps_shadow_blur_h_) post_ps_shadow_blur_h_->Release();
+    if (post_ps_shadow_gen_) post_ps_shadow_gen_->Release();
+    if (post_ps_blur_) post_ps_blur_->Release();
+    if (post_ps_blit_) post_ps_blit_->Release();
+    if (post_vs_quad_) post_vs_quad_->Release();
+    if (post_vs_full_) post_vs_full_->Release();
+    for (int i = 0; i < 3; ++i) {
+        if (post_[i].srv) post_[i].srv->Release();
+        if (post_[i].rtv) post_[i].rtv->Release();
+        if (post_[i].tex) post_[i].tex->Release();
+        post_[i] = PostRT{};
+    }
+    post_sampler_ = nullptr;
+    post_cb_ = nullptr;
+    post_ps_shadow_comp_ = nullptr;
+    post_ps_shadow_blur_v_ = nullptr;
+    post_ps_shadow_blur_h_ = nullptr;
+    post_ps_shadow_gen_ = nullptr;
+    post_ps_blur_ = nullptr;
+    post_ps_blit_ = nullptr;
+    post_vs_quad_ = nullptr;
+    post_vs_full_ = nullptr;
+    post_w_ = post_h_ = 0;
+}
+
+void Compositor::ensure_post_rt(ID3D11Device* dev, UINT w, UINT h) {
+    if (post_w_ == w && post_h_ == h && post_[0].tex) return;
+    for (int i = 0; i < 3; ++i) {
+        if (post_[i].srv) post_[i].srv->Release();
+        if (post_[i].rtv) post_[i].rtv->Release();
+        if (post_[i].tex) post_[i].tex->Release();
+        post_[i] = PostRT{};
+    }
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = w; td.Height = h; td.MipLevels = 1; td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    for (int i = 0; i < 3; ++i) {
+        if (SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &post_[i].tex))) {
+            dev->CreateRenderTargetView(post_[i].tex, nullptr, &post_[i].rtv);
+            dev->CreateShaderResourceView(post_[i].tex, nullptr, &post_[i].srv);
+        }
+    }
+    post_w_ = w; post_h_ = h;
+}
+
+void Compositor::post_fullscreen_pass(ID3D11DeviceContext* ctx, ID3D11RenderTargetView* rtv,
+                                      ID3D11PixelShader* ps,
+                                      ID3D11ShaderResourceView* srv0, ID3D11ShaderResourceView* srv1,
+                                      const XMFLOAT4& c0, const XMFLOAT4& c1, const XMFLOAT4& c2,
+                                      const XMFLOAT4& c3) {
+    PostCB cb;
+    cb.ViewProj = XMMatrixIdentity();
+    cb.World = XMMatrixIdentity();
+    cb.c0 = c0; cb.c1 = c1; cb.c2 = c2; cb.c3 = c3;
+    ctx->UpdateSubresource(post_cb_, 0, nullptr, &cb, 0, 0);
+    ctx->OMSetRenderTargets(1, &rtv, nullptr);
+    ctx->VSSetShader(post_vs_full_, nullptr, 0);
+    ctx->PSSetShader(ps, nullptr, 0);
+    ctx->VSSetConstantBuffers(0, 1, &post_cb_);
+    ctx->PSSetConstantBuffers(0, 1, &post_cb_);
+    ctx->PSSetSamplers(0, 1, &post_sampler_);
+    ID3D11ShaderResourceView* srvs[2] = { srv0, srv1 };
+    ctx->PSSetShaderResources(0, 2, srvs);
+    UINT stride = sizeof(Vertex), off = 0;
+    ctx->IASetVertexBuffers(0, 1, &vb2d_, &stride, &off);
+    ctx->IASetIndexBuffer(ib_, DXGI_FORMAT_R16_UINT, 0);
+    ctx->IASetInputLayout(effect_.input_layout());
+    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ctx->DrawIndexed(6, 0, 0);
+}
+
+bool Compositor::draw_layer_posted(ID3D11DeviceContext* ctx, ID3D11RenderTargetView* rtv,
+                                   Scene& scene, const std::shared_ptr<Layer>& l,
+                                   ID3D11ShaderResourceView* srv, const XMMATRIX& viewProj,
+                                   bool is_2d, const VisualParams& p,
+                                   float width, float height, const ScreenToWorldZ0& z0) {
+    (void)scene;
+    const XMMATRIX world = is_2d ? l->screen_matrix_with_parent(&scene)
+                                 : l->world_matrix_with_parent(&scene, z0);
+
+    float minx, miny, maxx, maxy;
+    compute_quad_aabb(world, viewProj, width, height, minx, miny, maxx, maxy);
+
+    // 对称留白：投影 = max(|offset|) + blur*1.4 + 4（3-sigma 尾迹全包容），模糊叠加取最大
+    UINT pad = 0;
+    if (p.shadow_enabled) {
+        const float shadow_need = std::max(std::fabs(p.shadow_offset_x), std::fabs(p.shadow_offset_y)) + p.shadow_blur * 1.4f;
+        pad = (UINT)std::ceil(shadow_need) + 4;
+    }
+    if (p.blur_enabled) {
+        const int N = blur_passes(p.blur_strength);
+        float spread = 0.0f;
+        for (int i = 1; i <= N; ++i) spread += (float)i * 1.5f;
+        const UINT bpad = (UINT)std::ceil(spread) + 4;
+        if (bpad > pad) pad = bpad;
+    }
+    if (pad > 256) pad = 256;
+    UINT qw = (UINT)std::ceil(maxx - minx);
+    UINT qh = (UINT)std::ceil(maxy - miny);
+    if (qw < 1) qw = 1; if (qh < 1) qh = 1;
+    const UINT rw = qw + pad * 2, rh = qh + pad * 2;
+    ensure_post_rt(dev_, rw, rh);
+
+    UINT stride = sizeof(Vertex), off = 0;
+
+    // 1) 渲染图层到 post_[0]（预乘混合，留白平移不改变图层逻辑位置/锚点/宽高）
+    const XMMATRIX ortho2 = XMMatrixOrthographicOffCenterLH(0.0f, (float)rw, (float)rh, 0.0f, 0.0f, 1.0f);
+    const XMMATRIX shift = XMMatrixTranslation((float)pad - minx, (float)pad - miny, 0.0f);
+    const XMMATRIX world2 = XMMatrixMultiply(world, shift);
+    D3D11_VIEWPORT vp2{ 0.0f, 0.0f, (float)rw, (float)rh, 0.0f, 1.0f };
+    ctx->RSSetViewports(1, &vp2);
+    ctx->OMSetRenderTargets(1, &post_[0].rtv, nullptr);
+    ctx->OMSetBlendState(blend_, nullptr, 0xFFFFFFFF);
+    float clr[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    ctx->ClearRenderTargetView(post_[0].rtv, clr);
+    effect_.bind(ctx);
+    effect_.apply(ctx, ortho2, world2, srv, p);
+    ctx->IASetVertexBuffers(0, 1, is_2d ? &vb2d_ : &vb3d_, &stride, &off);
+    ctx->IASetIndexBuffer(ib_, DXGI_FORMAT_R16_UINT, 0);
+    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ctx->DrawIndexed(6, 0, 0);
+
+    // 2) Kawase 模糊（乒乓，全屏覆写）
+    int content = 0, other = 1;
+    if (p.blur_enabled) {
+        const int passes = blur_passes(p.blur_strength);
+        ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+        for (int i = 0; i < passes; ++i) {
+            const float offpx = (float)(i + 1);
+            const XMFLOAT4 c0(1.0f / rw, 1.0f / rh, offpx, 0.0f);
+            post_fullscreen_pass(ctx, post_[other].rtv, post_ps_blur_, post_[content].srv, nullptr,
+                                 c0, XMFLOAT4(0, 0, 0, 0), XMFLOAT4(0, 0, 0, 0), XMFLOAT4(1, 1, 0, 0));
+            std::swap(content, other);
+        }
+    }
+
+    // 3) 阴影 Alpha 生成 + 横/纵两趟可分离高斯（3-sigma 归零，显式边界判断）
+    int shadow_rt = 2;
+    if (p.shadow_enabled) {
+        const float sigma = std::max(p.shadow_blur / 3.0f, 0.5f);
+        const float step_px = std::max(1.0f, (p.shadow_blur * 1.25f) / 24.0f);
+        const XMFLOAT4 c0(1.0f / rw, 1.0f / rh, 0.0f, sigma);
+        const XMFLOAT4 c1(p.shadow_color[0], p.shadow_color[1], p.shadow_color[2], p.shadow_opacity);
+        const XMFLOAT4 c2(p.shadow_offset_x, p.shadow_offset_y, step_px, 0.0f);
+        const XMFLOAT4 c3(1.0f, 1.0f, 0.0f, 0.0f);   // post RT 精确尺寸 → uv_max=(1,1)
+        const int free_rt = 1 - content;
+        ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+        float z[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        ctx->ClearRenderTargetView(post_[2].rtv, z);
+        ctx->ClearRenderTargetView(post_[free_rt].rtv, z);
+        // 3a) 阴影 Alpha 生成（偏移采样，无模糊）
+        post_fullscreen_pass(ctx, post_[2].rtv, post_ps_shadow_gen_, post_[content].srv, nullptr, c0, c1, c2, c3);
+        // 3b) 两趟可分离高斯（H + V），blur<=0.01 跳过直通
+        if (p.shadow_blur > 0.01f) {
+            post_fullscreen_pass(ctx, post_[free_rt].rtv, post_ps_shadow_blur_h_, post_[2].srv, nullptr, c0, c1, c2, c3);
+            post_fullscreen_pass(ctx, post_[2].rtv, post_ps_shadow_blur_v_, post_[free_rt].srv, nullptr, c0, c1, c2, c3);
+        }
+    }
+
+    // 4) 合成回场景（定位四边形 + 预乘 SrcOver：out = src + shadow*(1-src.a)）
+    ctx->OMSetBlendState(blend_, nullptr, 0xFFFFFFFF);
+    ctx->OMSetRenderTargets(1, &rtv, nullptr);
+    D3D11_VIEWPORT vpsc{ 0.0f, 0.0f, width, height, 0.0f, 1.0f };
+    ctx->RSSetViewports(1, &vpsc);
+    const XMMATRIX ortho = XMMatrixOrthographicOffCenterLH(0.0f, width, height, 0.0f, 0.0f, 1.0f);
+    const XMMATRIX comp_world = XMMatrixMultiply(
+        XMMatrixScaling((float)rw, (float)rh, 1.0f),
+        XMMatrixTranslation(minx - (float)pad + rw * 0.5f, miny - (float)pad + rh * 0.5f, 0.0f));
+    PostCB cb;
+    cb.ViewProj = ortho;
+    cb.World = comp_world;
+    cb.c0 = XMFLOAT4(0, 0, 0, 0);
+    cb.c1 = XMFLOAT4(p.shadow_color[0], p.shadow_color[1], p.shadow_color[2], p.shadow_opacity);
+    cb.c2 = XMFLOAT4(0, 0, 0, 0);
+    cb.c3 = XMFLOAT4(0, 0, 0, 0);
+    ctx->UpdateSubresource(post_cb_, 0, nullptr, &cb, 0, 0);
+    ctx->VSSetShader(post_vs_quad_, nullptr, 0);
+    ctx->PSSetShader(p.shadow_enabled ? post_ps_shadow_comp_ : post_ps_blit_, nullptr, 0);
+    ctx->VSSetConstantBuffers(0, 1, &post_cb_);
+    ctx->PSSetConstantBuffers(0, 1, &post_cb_);
+    ctx->PSSetSamplers(0, 1, &post_sampler_);
+    ID3D11ShaderResourceView* srvs[2] = { post_[content].srv, post_[shadow_rt].srv };
+    ctx->PSSetShaderResources(0, p.shadow_enabled ? 2 : 1, srvs);
+    ctx->IASetVertexBuffers(0, 1, &vb2d_, &stride, &off);
+    ctx->IASetIndexBuffer(ib_, DXGI_FORMAT_R16_UINT, 0);
+    ctx->IASetInputLayout(effect_.input_layout());
+    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ctx->DrawIndexed(6, 0, 0);
+
+    ctx->OMSetRenderTargets(1, &rtv, nullptr);
+    return true;
 }
 
 } // namespace z2z

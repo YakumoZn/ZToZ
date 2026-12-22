@@ -10,6 +10,9 @@ const IEffectHandler* audio_gate_effect_handler();
 const IEffectHandler* audio_compressor_effect_handler();
 const IEffectHandler* color_correction_effect_handler();
 const IEffectHandler* rounded_rect_effect_handler();
+const IEffectHandler* blur_effect_handler();
+const IEffectHandler* shape_mask_effect_handler();
+const IEffectHandler* drop_shadow_effect_handler();
 
 namespace {
 std::vector<const IEffectHandler*>& registry() {
@@ -29,6 +32,9 @@ void register_builtin_effects() {
     registry().push_back(audio_compressor_effect_handler());
     registry().push_back(color_correction_effect_handler());
     registry().push_back(rounded_rect_effect_handler());
+    registry().push_back(blur_effect_handler());
+    registry().push_back(shape_mask_effect_handler());
+    registry().push_back(drop_shadow_effect_handler());
 }
 
 const IEffectHandler* find_effect_handler(EffectType type) {

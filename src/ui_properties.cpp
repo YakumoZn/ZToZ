@@ -499,10 +499,8 @@ static void build_effect_stack(UIState& st, Layer* l, CompositionCommandQueue& q
     ctx.prop_cell = [](const char* label) { prop_cell(label); };
     ctx.commit = [&](const LayerEffect& fx) {
         CompositionCommand c; c.type = CompositionCommand::Type::UpdateLayerEffect;
-        c.layer = l->id; c.effect_instance = fx.instance_id; c.effect_enabled = fx.enabled;
-        c.crop_params = fx.crop; c.chroma_key_params = fx.chroma_key;
-        c.gain_params = fx.gain; c.gate_params = fx.gate; c.compressor_params = fx.compressor;
-        c.color_correction_params = fx.color_correction; c.rounded_rect_params = fx.rounded_rect;
+        c.layer = l->id; c.effect_instance = fx.instance_id;
+        c.effect_data = fx;   // 完整快照（含 blur/shape_mask/drop_shadow 及未来效果）
         queue.push(c);
     };
     ctx.start_eyedropper = [&](const LayerEffect& fx) {

@@ -15,6 +15,8 @@
 namespace z2z {
 
 class Recorder;
+class VcamOutput;
+class Streamer;
 
 struct UIState {
     LayerId selected = 0;          // 0 = 无选中图层
@@ -49,6 +51,13 @@ struct UIState {
     // FFmpeg 缺失拦截弹窗
     bool show_ffmpeg_modal = false;
     bool ffmpeg_modal_just_started = false;   // 用于自动开始下载
+
+    // 虚拟摄像机注册引导弹窗（##VcamRegModal）
+    bool show_vcam_reg_modal = false;          // 弹窗打开状态
+    bool vcam_reg_modal_open_pending = false;  // 延迟打开标志（避免在菜单作用域内 OpenPopup）
+
+    // 推流码显示/隐藏（离开设置窗自动复位隐藏，防直播误开社死）
+    bool stream_show_key = false;
 
     // 统一新建图层弹窗（##CreateLayerModal）
     int create_layer_type = -1;          // 0=Null 1=Solid 2=Text 3=Media 4=Browser 5=Display 6=Window 7=Game 8=AudioDesktop 9=AudioMic 10=AudioProcess 11=Comp 12=Image
@@ -105,6 +114,8 @@ void ui_build(UIState& st, SceneCollection& collection, CompositionCommandQueue&
               SourceRegistry& registry,
               std::vector<ID3D11ShaderResourceView*>& textures,
               Recorder& recorder,
+              VcamOutput& vcam,
+              Streamer& streamer,
               ID3D11ShaderResourceView* scene_srv,
               ID3D11Texture2D* scene_tex,
               int canvas_w, int canvas_h, int canvas_fps,

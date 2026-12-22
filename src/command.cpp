@@ -615,14 +615,11 @@ void CompositionCommandQueue::drain_into(SceneCollection& collection, SourceRegi
             if (!l) break;
             for (auto& e : l->effects) {
                 if (e.instance_id == c.effect_instance) {
-                    e.enabled = c.effect_enabled;
-                    if (e.type == EffectType::Crop) e.crop = c.crop_params;
-                    else if (e.type == EffectType::ChromaKey) e.chroma_key = c.chroma_key_params;
-                    else if (e.type == EffectType::AudioGain) e.gain = c.gain_params;
-                    else if (e.type == EffectType::AudioGate) e.gate = c.gate_params;
-                    else if (e.type == EffectType::AudioCompressor) e.compressor = c.compressor_params;
-                    else if (e.type == EffectType::ColorCorrection) e.color_correction = c.color_correction_params;
-                    else if (e.type == EffectType::RoundedRect) e.rounded_rect = c.rounded_rect_params;
+                    const uint64_t id = e.instance_id;
+                    const EffectType t = e.type;
+                    e = c.effect_data;   // 完整快照透传（新旧效果及未来效果 100%）
+                    e.instance_id = id;  // 保留实例 id 与类型
+                    e.type = t;
                     break;
                 }
             }

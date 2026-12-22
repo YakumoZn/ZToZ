@@ -64,10 +64,12 @@ void build_properties_panel(UIState& st, Scene& scene, SceneCollection& collecti
                             const std::vector<std::shared_ptr<Z2ZSource>>& sources,
                             AudioMixer& mixer, int canvas_w, int canvas_h);
 void build_mixer_panel(UIState& st, Scene& scene, CompositionCommandQueue& queue, AudioMixer& mixer);
-void build_controls_panel(Recorder& recorder, AppSettings& settings, UIState& st,
+void build_controls_panel(Recorder& recorder, VcamOutput& vcam, Streamer& streamer,
+                          AppSettings& settings, UIState& st,
                           ID3D11Texture2D* scene_tex, const Scene* scene, int canvas_w, int canvas_h);
-void build_settings_modal(UIState& st, AppSettings& settings, Recorder& recorder, const Scene* scene,
-                          const std::shared_ptr<UpdateInfo>& update_info);
+void build_settings_modal(UIState& st, AppSettings& settings, Recorder& recorder, VcamOutput& vcam,
+                          Streamer& streamer,
+                          const Scene* scene, const std::shared_ptr<UpdateInfo>& update_info);
 void build_update_modal(UIState& st, AppSettings& settings, const std::shared_ptr<UpdateInfo>& update_info);
 
 } // namespace z2z

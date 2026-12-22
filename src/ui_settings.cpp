@@ -1,8 +1,11 @@
 #include "ui_internal.h"
 #include "version.h"
 #include "output.h"
+#include "vcam_output.h"
+#include "streamer.h"
 #include "ffmpeg_installer.h"
 #include <shellapi.h>
+#include <cstring>
 
 namespace z2z {
 
@@ -50,8 +53,9 @@ bool SliderWithInputFloat(const char* label, float* v, float vmin, float vmax, c
     return changed;
 }
 
-void build_settings_modal(UIState& st, AppSettings& settings, Recorder& recorder, const Scene* scene,
-                          const std::shared_ptr<UpdateInfo>& update_info) {
+void build_settings_modal(UIState& st, AppSettings& settings, Recorder& recorder, VcamOutput& vcam,
+                          Streamer& streamer,
+                          const Scene* scene, const std::shared_ptr<UpdateInfo>& update_info) {
     if (!st.show_settings) return;
     bool open = true;
     ImGui::SetNextWindowSize(ImVec2(700, 320), ImGuiCond_FirstUseEver);
@@ -64,6 +68,8 @@ void build_settings_modal(UIState& st, AppSettings& settings, Recorder& recorder
         if (ImGui::Selectable(tr("settings.video"), st.settings_page == 1)) st.settings_page = 1;
         if (ImGui::Selectable(tr("settings.output"), st.settings_page == 2)) st.settings_page = 2;
         if (ImGui::Selectable(tr("settings.audio"), st.settings_page == 3)) st.settings_page = 3;
+        if (ImGui::Selectable(tr("settings.vcam"), st.settings_page == 4)) st.settings_page = 4;
+        if (ImGui::Selectable(tr("settings.stream"), st.settings_page == 5)) st.settings_page = 5;
         ImGui::EndChild();
         ImGui::SameLine();
 
@@ -110,10 +116,10 @@ void build_settings_modal(UIState& st, AppSettings& settings, Recorder& recorder
                 }
 
                 prop_cell(tr("settings.language"));
-                const char* langs[] = {"中文", "English"};
-                int lidx = (settings.language == "en-US") ? 1 : 0;
-                if (ImGui::Combo("##lang", &lidx, langs, 2)) {
-                    settings.language = (lidx == 0) ? "zh-CN" : "en-US";
+                const char* langs[] = {"中文", "English", "日本語"};
+                int lidx = (settings.language == "en-US") ? 1 : (settings.language == "ja-JP") ? 2 : 0;
+                if (ImGui::Combo("##lang", &lidx, langs, 3)) {
+                    settings.language = (lidx == 0) ? "zh-CN" : (lidx == 1) ? "en-US" : "ja-JP";
                     st.pending_language = settings.language;   // 延迟到帧首 i18n_load，避免帧中失效 tr() 指针
                     SetWindowTextW(g_hwnd, wide_from_utf8(app_window_title()).c_str());
                 }
@@ -227,6 +233,88 @@ void build_settings_modal(UIState& st, AppSettings& settings, Recorder& recorder
                     settings.audio_bitrate_kbps = (aidx == 0) ? 128 : (aidx == 2 ? 320 : 192);
                 prop_cell(tr("settings.audio_recording"));
                 ImGui::Checkbox("##arec", &settings.enable_audio_recording);
+            } else if (st.settings_page == 4) {
+                // 虚拟摄像机：注册状态 + 注册/卸载
+                VcamRegState rs = vcam.check_registration();
+                prop_cell(tr("vcam.status"));
+                switch (rs) {
+                case VcamRegState::MissingDll:
+                    ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f), "%s", tr("vcam.status_missing"));
+                    break;
+                case VcamRegState::NotRegistered:
+                    ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.2f, 1.0f), "%s", tr("vcam.status_not_registered"));
+                    break;
+                case VcamRegState::StalePath:
+                    ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.2f, 1.0f), "%s", tr("vcam.status_stale"));
+                    break;
+                default:
+                    ImGui::TextColored(ImVec4(0.4f, 1.0f, 0.5f, 1.0f), "%s", tr("vcam.status_ready"));
+                    break;
+                }
+                prop_cell(tr("vcam.register"));
+                if (ImGui::Button(tr("vcam.register_btn"))) vcam.register_drivers();
+                prop_cell(tr("vcam.unregister"));
+                if (ImGui::Button(tr("vcam.unregister_btn"))) {
+                    if (vcam.running()) vcam.stop();   // 卸载前先停推帧
+                    vcam.unregister_drivers();
+                }
+            } else if (st.settings_page == 5) {
+                // 推流（RTMP）
+                const bool streaming = streamer.streaming();
+                if (streaming)
+                    ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.2f, 1.0f), "%s", tr("stream.locked"));
+                if (streaming) ImGui::BeginDisabled();
+
+                prop_cell(tr("stream.preset"));
+                const char* spresets[] = { tr("stream.preset_custom"), tr("stream.preset_bilibili"),
+                                           tr("stream.preset_twitch"), tr("stream.preset_youtube") };
+                int pidx = settings.stream_preset_index;
+                if (ImGui::Combo("##spreset", &pidx, spresets, 4)) {
+                    settings.stream_preset_index = pidx;
+                    if (pidx == 2) settings.rtmp_url = "rtmp://live.twitch.tv/app/";
+                    else if (pidx == 3) settings.rtmp_url = "rtmp://a.rtmp.youtube.com/live2/";
+                }
+                if (pidx == 1 && settings.rtmp_url.empty())
+                    ImGui::TextDisabled("rtmp://live-push.bilivideo.com/live-bvc/");
+
+                prop_cell(tr("stream.url"));
+                char urlbuf[512];
+                memset(urlbuf, 0, sizeof(urlbuf));
+                strncpy(urlbuf, settings.rtmp_url.c_str(), sizeof(urlbuf) - 1);
+                if (ImGui::InputText("##surl", urlbuf, sizeof(urlbuf))) settings.rtmp_url = urlbuf;
+
+                prop_cell(tr("stream.key"));
+                char keybuf[512];
+                memset(keybuf, 0, sizeof(keybuf));
+                strncpy(keybuf, settings.rtmp_key.c_str(), sizeof(keybuf) - 1);
+                const float kbtn_w = ImGui::CalcTextSize(tr(st.stream_show_key ? "stream.hide_key" : "stream.show_key")).x + 24.0f;
+                float kin_w = ImGui::GetContentRegionAvail().x - kbtn_w - ImGui::GetStyle().ItemSpacing.x;
+                if (kin_w < 80.0f) kin_w = 80.0f;
+                ImGui::SetNextItemWidth(kin_w);
+                if (ImGui::InputText("##skey", keybuf, sizeof(keybuf),
+                                     st.stream_show_key ? 0 : ImGuiInputTextFlags_Password))
+                    settings.rtmp_key = keybuf;
+                ImGui::SameLine();
+                if (ImGui::Button(tr(st.stream_show_key ? "stream.hide_key" : "stream.show_key")))
+                    st.stream_show_key = !st.stream_show_key;
+
+                SliderWithInputInt(tr("stream.video_bitrate"), &settings.stream_video_bitrate_kbps, 1000, 20000);
+
+                prop_cell(tr("stream.audio_bitrate"));
+                const char* sabr[] = {"96", "128", "160", "192", "320"};
+                int saidx = 2;
+                if (settings.stream_audio_bitrate_kbps == 96) saidx = 0;
+                else if (settings.stream_audio_bitrate_kbps == 128) saidx = 1;
+                else if (settings.stream_audio_bitrate_kbps == 192) saidx = 3;
+                else if (settings.stream_audio_bitrate_kbps == 320) saidx = 4;
+                if (ImGui::Combo("##sabr", &saidx, sabr, 5)) {
+                    const int vals[5] = {96, 128, 160, 192, 320};
+                    settings.stream_audio_bitrate_kbps = vals[saidx];
+                }
+
+                ImGui::TextDisabled("%s", tr("stream.hint"));
+
+                if (streaming) ImGui::EndDisabled();
             }
             ImGui::EndTable();
         }
@@ -235,11 +323,13 @@ void build_settings_modal(UIState& st, AppSettings& settings, Recorder& recorder
         if (ImGui::Button(tr("settings.ok"))) {
             save_settings(settings, settings_path().c_str());
             apply_settings(settings);
+            st.stream_show_key = false;
             st.show_settings = false;
         }
         ImGui::SameLine();
         if (ImGui::Button(tr("settings.cancel"))) {
             settings = st.settings_backup;
+            st.stream_show_key = false;
             st.show_settings = false;
         }
         ImGui::SameLine();
@@ -249,7 +339,7 @@ void build_settings_modal(UIState& st, AppSettings& settings, Recorder& recorder
         }
         ImGui::End();
     }
-    if (!open) { settings = st.settings_backup; st.show_settings = false; }
+    if (!open) { settings = st.settings_backup; st.stream_show_key = false; st.show_settings = false; }
 }
 
 void build_update_modal(UIState& st, AppSettings& settings, const std::shared_ptr<UpdateInfo>& update_info) {

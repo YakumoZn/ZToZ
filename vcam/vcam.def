@@ -1,0 +1,10 @@
+; ============================================================================
+; Z2z 虚拟摄像机 —— 导出定义
+; 以无修饰符号导出（PRIVATE），x86 下避免 _DllRegisterServer@0 修饰名
+; 导致 regsvr32 报「找不到入口点」。x64 下 __stdcall 无修饰，天然同名。
+; ============================================================================
+EXPORTS
+    DllGetClassObject   PRIVATE
+    DllCanUnloadNow     PRIVATE
+    DllRegisterServer   PRIVATE
+    DllUnregisterServer PRIVATE

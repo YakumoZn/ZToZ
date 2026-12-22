@@ -6,6 +6,7 @@
 #include <memory>
 #include <vector>
 #include <cstdio>
+#include <cwchar>
 
 #include "scene.h"
 #include "compositor.h"
@@ -14,6 +15,8 @@
 #include "command.h"
 #include "ui.h"
 #include "output.h"
+#include "vcam_output.h"
+#include "streamer.h"
 #include "settings.h"
 #include "i18n.h"
 #include "project.h"
@@ -130,6 +133,14 @@ static bool create_window_device(HWND& hwnd, int w, int h,
 }
 
 int main() {
+    // 静默注册/卸载入口：自提权后由 ShellExecuteEx(runas) 调用自身，不经 cmd.exe。
+    // 在创建窗口/D3D11/ImGui 之前拦截并直接返回。
+    {
+        const wchar_t* cl = GetCommandLineW();
+        if (wcsstr(cl, L"--vcam-register")) return vcam_exec_regsvr_direct(false) ? 0 : 1;
+        if (wcsstr(cl, L"--vcam-unregister")) return vcam_exec_regsvr_direct(true) ? 0 : 1;
+    }
+
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     setvbuf(stdout, nullptr, _IONBF, 0);
 
@@ -188,6 +199,12 @@ int main() {
 
     Recorder recorder;
     recorder.init(dev);
+
+    VcamOutput vcam;
+    vcam.init(dev);
+
+    Streamer streamer;
+    streamer.init(dev);
 
     // 源注册
     SourceRegistry sources;
@@ -294,7 +311,7 @@ int main() {
         }
 
         ui_new_frame();
-        ui_build(ui_state, collection, queue, source_list, sources, all_textures, recorder, scene_srv, scene_tex, eff_w, eff_h, eff_fps, settings, history, mixer, update_info);
+        ui_build(ui_state, collection, queue, source_list, sources, all_textures, recorder, vcam, streamer, scene_srv, scene_tex, eff_w, eff_h, eff_fps, settings, history, mixer, update_info);
 
         queue.drain_into(collection, sources, (float)canvas_w, (float)canvas_h, &history, ui_state.ui_gesture_active, dev);
 
@@ -343,11 +360,12 @@ int main() {
         if (scene) {
             ScreenToWorldZ0 z0 = reference_z0((float)canvas_w, (float)canvas_h);
             comp.render(ctx, scene_rtv, collection, (float)canvas_w, (float)canvas_h);
-            recorder.capture_frame(ctx, scene_tex, &mixer, scene, &collection, z0);
+            recorder.capture_frame(ctx, scene_tex);
+            vcam.capture_frame(ctx, scene_tex, canvas_w, canvas_h, eff_fps);
+            streamer.capture_frame(ctx, scene_tex, canvas_w, canvas_h, eff_fps);
 
-            // 未录制或暂停时按本帧实际 dt 混音：保持电平表实时 + 排空环形缓冲，
-            // 避免高刷屏抽空缓冲、也避免恢复时灌入暂停期间的过期声音
-            if (!recorder.recording() || recorder.paused()) {
+            // 统一音频：每帧按真实 dt 混音一次，同时喂给录屏 + 推流（互不抢占），并保持电平表实时
+            {
                 static std::chrono::steady_clock::time_point last_audio = std::chrono::steady_clock::now();
                 auto now_a = std::chrono::steady_clock::now();
                 double dt = std::chrono::duration<double>(now_a - last_audio).count();
@@ -357,6 +375,10 @@ int main() {
                 if (af > 4800) af = 4800;
                 std::vector<float> abuf(af * 2);
                 mixer.mix(scene, &collection, z0, af, abuf.data(), nullptr);
+                if (recorder.recording() && !recorder.paused())
+                    recorder.push_audio(abuf.data(), af);
+                if (streamer.streaming())
+                    streamer.push_audio_pcm(abuf.data(), af);
             }
         }
 
@@ -379,6 +401,8 @@ int main() {
     save_project(workspace_path.c_str(), collection);
 
     recorder.shutdown();
+    vcam.shutdown();
+    streamer.shutdown();
     capture->shutdown();
     ui_shutdown();
     for (auto* t : all_textures) t->Release();

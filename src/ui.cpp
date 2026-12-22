@@ -4,6 +4,8 @@
 #include "image.h"
 #include "project.h"
 #include "output.h"
+#include "vcam_output.h"
+#include "streamer.h"
 #include "window_capture.h"
 #include "i18n.h"
 #include "ffmpeg_installer.h"
@@ -289,8 +291,9 @@ void build_scenes_panel(UIState& st, SceneCollection& collection, CompositionCom
 }
 
 // ---- Controls ----
-void build_controls_panel(Recorder& recorder, AppSettings& settings, UIState& st, ID3D11Texture2D* scene_tex,
-                          const Scene* scene, int canvas_w, int canvas_h) {
+void build_controls_panel(Recorder& recorder, VcamOutput& vcam, Streamer& streamer,
+                          AppSettings& settings, UIState& st,
+                          ID3D11Texture2D* scene_tex, const Scene* scene, int canvas_w, int canvas_h) {
     ImGui::Begin(win_title("panel.controls", "PanelControls").c_str(), &st.show_controls);
 
     if (!recorder.recording()) {
@@ -352,6 +355,59 @@ void build_controls_panel(Recorder& recorder, AppSettings& settings, UIState& st
         }
     }
 
+    // 推流启停（独立于录制/虚拟摄像机，三者可任意并行）
+    {
+        StreamState ss = streamer.state();
+        if (ss == StreamState::Idle || ss == StreamState::Error) {
+            if (ImGui::Button(tr("stream.start"), ImVec2(-1.0f, 0.0f))) {
+                if (resolve_ffmpeg_path(settings.ffmpeg_path).empty()) {
+                    st.show_ffmpeg_modal = true;   // 缺失 FFmpeg：复用引导弹窗
+                } else if (settings.rtmp_url.empty()) {
+                    snprintf(st.status_msg, sizeof(st.status_msg), "%s", tr("stream.err_no_url"));
+                    st.status_msg_until = ImGui::GetTime() + 4.0;
+                    st.settings_page = 5;          // 定位到「推流」页签
+                    st.settings_backup = settings;
+                    st.show_settings = true;
+                } else if (!streamer.start(settings, scene)) {
+                    snprintf(st.status_msg, sizeof(st.status_msg), "%s: %s",
+                             tr("stream.err_start"), streamer.last_error().c_str());
+                    st.status_msg_until = ImGui::GetTime() + 4.0;
+                }
+            }
+        } else {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.85f, 0.30f, 0.10f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(1.0f, 0.42f, 0.16f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.70f, 0.22f, 0.08f, 1.0f));
+            if (ImGui::Button(tr("stream.stop"), ImVec2(-1.0f, 0.0f))) streamer.stop();
+            ImGui::PopStyleColor(3);
+        }
+    }
+
+    // 虚拟摄像机启停（独立于录制）
+    if (vcam.running()) {
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.55f, 0.30f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.26f, 0.70f, 0.40f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.14f, 0.45f, 0.25f, 1.0f));
+        if (ImGui::Button(tr("vcam.stop"), ImVec2(-1.0f, 0.0f))) vcam.stop();
+        ImGui::PopStyleColor(3);
+    } else {
+        if (ImGui::Button(tr("vcam.start"), ImVec2(-1.0f, 0.0f))) {
+            VcamRegState rs = vcam.check_registration();
+            if (rs == VcamRegState::MissingDll) {
+                snprintf(st.status_msg, sizeof(st.status_msg), "%s", tr("vcam.err_missing_dll"));
+                st.status_msg_until = ImGui::GetTime() + 4.0;
+            } else if (rs == VcamRegState::Ready) {
+                if (!vcam.start()) {
+                    snprintf(st.status_msg, sizeof(st.status_msg), "%s", tr("vcam.err_start"));
+                    st.status_msg_until = ImGui::GetTime() + 4.0;
+                }
+            } else {
+                st.show_vcam_reg_modal = true;         // 未注册/旧路径 → 打开引导弹窗
+                st.vcam_reg_modal_open_pending = true;
+            }
+        }
+    }
+
     // 截屏
     if (ImGui::Button(tr("rec.screenshot"), ImVec2(-1.0f, 0.0f))) {
         std::wstring dir = recordings_dir(settings);
@@ -369,12 +425,13 @@ void build_controls_panel(Recorder& recorder, AppSettings& settings, UIState& st
         }
     }
 
+    ImGui::Separator();
+
     if (ImGui::Button(tr("menu.open_recordings"), ImVec2(-1.0f, 0.0f))) {
         std::wstring dir = recordings_dir(settings);
         HINSTANCE r = ShellExecuteW(nullptr, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         if ((INT_PTR)r <= 32) std::printf("[ui] open recordings failed (%ld), path: %ls\n", (long)(INT_PTR)r, dir.c_str());
-    }
-    if (ImGui::Button(tr("menu.settings"), ImVec2(-1.0f, 0.0f))) {
+    }    if (ImGui::Button(tr("menu.settings"), ImVec2(-1.0f, 0.0f))) {
         st.settings_backup = settings;
         st.show_settings = true;
     }
@@ -484,8 +541,9 @@ static void build_menu_bar(UIState& st, SceneCollection& collection, Composition
 }
 
 // ---- 状态栏 ----
-static void build_status_bar(const SceneCollection& collection, const Recorder& recorder, UIState& st,
-                             int canvas_w, int canvas_h, int canvas_fps) {
+static void build_status_bar(const SceneCollection& collection, const Recorder& recorder,
+                             const VcamOutput& vcam, const Streamer& streamer,
+                             UIState& st, int canvas_w, int canvas_h, int canvas_fps) {
     const float status_h = 28.0f;
     ImGuiViewport* vp = ImGui::GetMainViewport();
     ImGuiWindowFlags sb_flags = ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings;
@@ -517,8 +575,8 @@ static void build_status_bar(const SceneCollection& collection, const Recorder& 
                     canvas_fps, rstate);
     }
 
-    // 右侧：录制计时 + FPS
-    float right_w = 280.0f;
+    // 右侧：录制计时 + 虚拟摄像机 + 推流 + FPS
+    float right_w = 520.0f;
     float avail = ImGui::GetContentRegionAvail().x;
     if (avail > right_w + 20.0f) {
         ImGui::SameLine(avail - right_w);
@@ -530,6 +588,29 @@ static void build_status_bar(const SceneCollection& collection, const Recorder& 
             ImGui::TextColored(ImVec4(1.0f, 0.25f, 0.25f, 1.0f), "REC %02d:%02d:%02d", hh, mm, ss);
         } else {
             ImGui::TextDisabled("%s", tr("status.idle"));
+        }
+        ImGui::SameLine();
+        if (vcam.running())
+            ImGui::TextColored(ImVec4(0.35f, 1.0f, 0.45f, 1.0f), "VCAM");
+        else
+            ImGui::TextDisabled("VCAM");
+        ImGui::SameLine();
+        {
+            StreamState ss = streamer.state();
+            if (ss == StreamState::Live) {
+                int secs = (int)streamer.elapsed_seconds();
+                int hh = secs / 3600, mm = (secs % 3600) / 60, ss2 = secs % 60;
+                ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.15f, 1.0f), "\xE2\x97\x8F LIVE %02d:%02d:%02d", hh, mm, ss2);
+                if (streamer.dropped_frames() > 0) {
+                    ImGui::SameLine();
+                    ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.3f, 1.0f), "%s",
+                                       tr("stream.dropped"), (unsigned long long)streamer.dropped_frames());
+                }
+            } else if (ss == StreamState::Connecting) {
+                ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.3f, 1.0f), "%s...", tr("stream.connecting"));
+            } else {
+                ImGui::TextDisabled("LIVE");
+            }
         }
         ImGui::SameLine();
         ImGui::Text("%.1f FPS", s_fps);
@@ -785,6 +866,36 @@ static void build_ffmpeg_missing_modal(UIState& st, AppSettings& settings) {
     if (!open) st.show_ffmpeg_modal = false;
 }
 
+// ---- 虚拟摄像机注册引导弹窗（单次 UAC 双位宽注册后直接启动）----
+static void build_vcam_reg_modal(UIState& st, VcamOutput& vcam) {
+    if (!st.show_vcam_reg_modal) return;
+    const std::string title = std::string(tr("vcam.reg_modal_title")) + "###VcamRegModal";
+    if (st.vcam_reg_modal_open_pending) {
+        ImGui::OpenPopup(title.c_str());
+        st.vcam_reg_modal_open_pending = false;
+    }
+    bool open = true;
+    if (ImGui::BeginPopupModal(title.c_str(), &open, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::TextWrapped("%s", tr("vcam.reg_prompt"));
+        ImGui::Separator();
+        if (ImGui::Button(tr("vcam.reg_and_start"), ImVec2(200.0f, 0.0f))) {
+            const bool ok = vcam.register_drivers();  // 单次 UAC（阻塞，等待提权进程结束）
+            if (ok) vcam.start();
+            st.show_vcam_reg_modal = false;
+            if (!ok) {
+                snprintf(st.status_msg, sizeof(st.status_msg), "%s: %s",
+                         tr("vcam.err_register"), vcam.last_error().c_str());
+                st.status_msg_until = ImGui::GetTime() + 4.0;
+            }
+        }
+        ImGui::SameLine();
+        if (ImGui::Button(tr("btn.cancel"))) st.show_vcam_reg_modal = false;
+        if (ImGui::IsKeyPressed(ImGuiKey_Escape)) st.show_vcam_reg_modal = false;
+        ImGui::EndPopup();
+    }
+    if (!open) st.show_vcam_reg_modal = false;
+}
+
 // ---- 默认工作区布局（DockBuilder）----
 static void setup_default_dock_layout(ImGuiID dockspace_id, const ImVec2& size) {
     ImGui::DockBuilderRemoveNode(dockspace_id);
@@ -853,11 +964,11 @@ static void handle_eyedropper(UIState& st, SceneCollection& collection, Composit
         e->chroma_key.key_color[1] = st.eyedropper_orig[1];
         e->chroma_key.key_color[2] = st.eyedropper_orig[2];
         CompositionCommand c; c.type = CompositionCommand::Type::UpdateLayerEffect;
-        c.layer = st.eyedropper_layer; c.effect_instance = st.eyedropper_effect; c.effect_enabled = e->enabled;
-        c.chroma_key_params = e->chroma_key;
-        c.chroma_key_params.key_color[0] = st.eyedropper_cur[0];
-        c.chroma_key_params.key_color[1] = st.eyedropper_cur[1];
-        c.chroma_key_params.key_color[2] = st.eyedropper_cur[2];
+        c.layer = st.eyedropper_layer; c.effect_instance = st.eyedropper_effect;
+        c.effect_data = *e;   // 完整快照（含 enabled）
+        c.effect_data.chroma_key.key_color[0] = st.eyedropper_cur[0];
+        c.effect_data.chroma_key.key_color[1] = st.eyedropper_cur[1];
+        c.effect_data.chroma_key.key_color[2] = st.eyedropper_cur[2];
         queue.push(c);
         st.eyedropper_active = false;
     } else if (rb || esc) {
@@ -873,6 +984,8 @@ void ui_build(UIState& st, SceneCollection& collection, CompositionCommandQueue&
               SourceRegistry& registry,
               std::vector<ID3D11ShaderResourceView*>& textures,
               Recorder& recorder,
+              VcamOutput& vcam,
+              Streamer& streamer,
               ID3D11ShaderResourceView* scene_srv,
               ID3D11Texture2D* scene_tex,
               int canvas_w, int canvas_h, int canvas_fps,
@@ -915,11 +1028,11 @@ void ui_build(UIState& st, SceneCollection& collection, CompositionCommandQueue&
     if (st.show_layers) build_layers_panel(st, *scene, collection, queue, source_list, registry, textures);
     if (st.show_properties) build_properties_panel(st, *scene, collection, queue, source_list, mixer, canvas_w, canvas_h);
     if (st.show_mixer) build_mixer_panel(st, *scene, queue, mixer);
-    if (st.show_controls) build_controls_panel(recorder, settings, st, scene_tex, scene, canvas_w, canvas_h);
+    if (st.show_controls) build_controls_panel(recorder, vcam, streamer, settings, st, scene_tex, scene, canvas_w, canvas_h);
 
     // ---- 底部状态栏（ViewportSideBar：固定于主视口底边）----
     if (st.show_status_bar) {
-        build_status_bar(collection, recorder, st, canvas_w, canvas_h, canvas_fps);
+        build_status_bar(collection, recorder, vcam, streamer, st, canvas_w, canvas_h, canvas_fps);
     }
 
     if (st.show_window_picker) {
@@ -946,12 +1059,13 @@ void ui_build(UIState& st, SceneCollection& collection, CompositionCommandQueue&
         ImGui::End();
     }
 
-    build_settings_modal(st, settings, recorder, scene, update_info);
+    build_settings_modal(st, settings, recorder, vcam, streamer, scene, update_info);
     build_comp_modal(st, collection, queue, recorder);
     build_rename_scene_modal(st, queue);
     build_update_modal(st, settings, update_info);
     build_rec_error_modal(st);
     build_ffmpeg_missing_modal(st, settings);
+    build_vcam_reg_modal(st, vcam);
     handle_eyedropper(st, collection, queue);
 
     // 显式手势状态：任一 ImGui 控件激活、视口左键拖拽、或右键拖摄像机
