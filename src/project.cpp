@@ -6,6 +6,7 @@
 #include "browser_source.h"
 #include "window_capture.h"
 #include "game_capture.h"
+#include "camera_source.h"
 #include <nlohmann/json.hpp>
 #include <fstream>
 #include <string>
@@ -261,6 +262,28 @@ static BrowserProps browser_from_json(const json& j) {
     return b;
 }
 
+static json camera_to_json(const CameraProps& c) {
+    json j;
+    j["symbolic_link"] = c.symbolic_link;
+    j["friendly_name"] = c.friendly_name;
+    j["width"] = c.width;
+    j["height"] = c.height;
+    j["fps"] = c.fps;
+    j["mirror_x"] = c.mirror_x;
+    return j;
+}
+
+static CameraProps camera_from_json(const json& j) {
+    CameraProps c;
+    c.symbolic_link = j.value("symbolic_link", "");
+    c.friendly_name = j.value("friendly_name", "");
+    c.width = j.value("width", 1280);
+    c.height = j.value("height", 720);
+    c.fps = j.value("fps", 30);
+    c.mirror_x = j.value("mirror_x", true);
+    return c;
+}
+
 static void load_layer(const json& lj, Scene& scene,
                        SourceRegistry& registry,
                        std::vector<std::shared_ptr<Z2ZSource>>& source_list,
@@ -297,6 +320,9 @@ static void load_layer(const json& lj, Scene& scene,
     l->is_game = lj.value("is_game", false);
     if (l->is_game && lj.contains("game_props") && lj["game_props"].is_object())
         l->game_props = game_props_from_json(lj["game_props"]);
+    l->is_camera = lj.value("is_camera", false);
+    if (l->is_camera && lj.contains("camera") && lj["camera"].is_object())
+        l->camera_props = camera_from_json(lj["camera"]);
     l->opacity = lj.value("opacity", 1.0f);
     // 效果栈反序列化 + 旧工程迁移（100% 兼容旧 .z2z）
     if (lj.contains("effects") && lj["effects"].is_array()) {
@@ -365,6 +391,11 @@ static void load_layer(const json& lj, Scene& scene,
         auto g = std::make_shared<GameCaptureSource>();
         g->init(device, nullptr);
         l->source = g;
+    } else if (l->is_camera) {
+        auto cam = std::make_shared<CameraSource>();
+        cam->init(device, l->camera_props);
+        cam->name = lj.value("source_name", "Camera");
+        l->source = cam;
     } else if (!l->is_comp) {
         l->source = resolve_source(lj.value("source_file", ""), lj.value("source_name", ""),
                                    registry, source_list, textures, device, file_map);
@@ -437,6 +468,8 @@ std::string serialize_collection(SceneCollection& collection) {
             if (l->is_window) lj["window_props"] = window_props_to_json(l->window_props);
             lj["is_game"] = l->is_game;
             if (l->is_game) lj["game_props"] = game_props_to_json(l->game_props);
+            lj["is_camera"] = l->is_camera;
+            if (l->is_camera) lj["camera"] = camera_to_json(l->camera_props);
             lj["opacity"] = l->opacity;
             lj["effects"] = json::array();
             for (auto& e : l->effects) lj["effects"].push_back(effect_to_json(e));
@@ -490,9 +523,8 @@ bool load_project(const wchar_t* path, SceneCollection& collection, SourceRegist
             if (sj.contains("camera")) load_camera(sj["camera"], scene.camera);
             if (sj.contains("layers") && sj["layers"].is_array()) {
                 std::unordered_map<LayerId, LayerId> id_map;
-                for (auto& lj : sj["layers"]) {
-                    load_layer(lj, scene, registry, source_list, textures, device, file_map, id_map);
-                }
+                for (auto it = sj["layers"].rbegin(); it != sj["layers"].rend(); ++it)
+                    load_layer(*it, scene, registry, source_list, textures, device, file_map, id_map);
                 for (auto& l : scene.layers()) {
                     if (l->parent_id != 0) {
                         auto it = id_map.find(l->parent_id);
@@ -580,6 +612,9 @@ static void load_layer_match(const json& lj, Scene& scene,
     l->is_game = lj.value("is_game", false);
     if (l->is_game && lj.contains("game_props") && lj["game_props"].is_object())
         l->game_props = game_props_from_json(lj["game_props"]);
+    l->is_camera = lj.value("is_camera", false);
+    if (l->is_camera && lj.contains("camera") && lj["camera"].is_object())
+        l->camera_props = camera_from_json(lj["camera"]);
     l->opacity = lj.value("opacity", 1.0f);
     // 效果栈反序列化 + 旧工程迁移（100% 兼容旧 .z2z）
     if (lj.contains("effects") && lj["effects"].is_array()) {
@@ -648,6 +683,11 @@ static void load_layer_match(const json& lj, Scene& scene,
         auto g = std::make_shared<GameCaptureSource>();
         g->init(device, nullptr);
         l->source = g;
+    } else if (l->is_camera) {
+        auto cam = std::make_shared<CameraSource>();
+        cam->init(device, l->camera_props);
+        cam->name = lj.value("source_name", "Camera");
+        l->source = cam;
     } else if (!l->is_comp) {
         l->source = match_source(lj.value("source_file", ""), lj.value("source_name", ""), source_list);
     }
@@ -678,7 +718,8 @@ bool deserialize_collection(const std::string& text, SceneCollection& collection
             if (sj.contains("camera")) load_camera(sj["camera"], scene.camera);
             if (sj.contains("layers") && sj["layers"].is_array()) {
                 std::unordered_map<LayerId, LayerId> id_map;
-                for (auto& lj : sj["layers"]) load_layer_match(lj, scene, source_list, id_map, device);
+                for (auto it = sj["layers"].rbegin(); it != sj["layers"].rend(); ++it)
+                    load_layer_match(*it, scene, source_list, id_map, device);
                 for (auto& l : scene.layers()) {
                     if (l->parent_id != 0) {
                         auto it = id_map.find(l->parent_id);
@@ -703,7 +744,8 @@ bool deserialize_collection(const std::string& text, SceneCollection& collection
         if (j.contains("camera")) load_camera(j["camera"], scene.camera);
         if (j.contains("layers") && j["layers"].is_array()) {
             std::unordered_map<LayerId, LayerId> id_map;
-            for (auto& lj : j["layers"]) load_layer_match(lj, scene, source_list, id_map, device);
+            for (auto it = j["layers"].rbegin(); it != j["layers"].rend(); ++it)
+                load_layer_match(*it, scene, source_list, id_map, device);
             for (auto& l : scene.layers()) {
                 if (l->parent_id != 0) {
                     auto it = id_map.find(l->parent_id);

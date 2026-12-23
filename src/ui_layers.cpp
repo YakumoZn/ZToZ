@@ -2,6 +2,7 @@
 #include "capture.h"
 #include "game_capture.h"
 #include "window_capture.h"
+#include "camera_source.h"
 #include "image.h"
 #include <commdlg.h>
 #include <unordered_set>
@@ -18,6 +19,7 @@ const char* layer_type_tag(const Layer* l) {
     if (l->is_comp) return "[Comp]";
     if (l->is_window) return "[Win]";
     if (l->is_game) return "[Game]";
+    if (l->is_camera) return "[Cam]";
     return "[Img]";
 }
 
@@ -161,6 +163,22 @@ static void build_create_layer_modal(UIState& st, Scene& scene, CompositionComma
             }
             can_ok = can_ok && !st.create_pre_image_path.empty();   // 叠加，不覆盖名称校验
         }
+        if (st.create_layer_type == 15) {   // 框选区域：选择区域 + 状态摘要
+            if (ImGui::Button(tr("region.select"))) {
+                st.region_pending = true;   // 主循环框选后自动重开本弹窗（保留草稿）
+                ImGui::CloseCurrentPopup();
+                st.create_layer_type = -1;
+                return;
+            }
+            ImGui::SameLine();
+            if (st.region_draft_valid) {
+                ImGui::Text("%s %d · %d × %d", tr("region.monitor_label"), st.region_draft.monitor_index + 1,
+                            st.region_draft.right - st.region_draft.left, st.region_draft.bottom - st.region_draft.top);
+            } else {
+                ImGui::TextDisabled("%s", tr("region.none"));
+            }
+            can_ok = can_ok && st.region_draft_valid;   // 未选区禁用确定
+        }
 
         ImGui::Separator();
         ImGui::BeginDisabled(!can_ok);
@@ -201,6 +219,38 @@ static void build_create_layer_modal(UIState& st, Scene& scene, CompositionComma
                 break;
             }
             case 13: c.type = CompositionCommand::Type::AddLayer; c.source = st.create_pre_source; break;
+            case 14: {
+                // 摄像头：无设备也必须创建图层；默认优先选首个名称不含 Z2z 的设备（防套娃）
+                auto devs = CameraSource::enumerate_devices();
+                std::string symlink, fname;
+                for (auto& d : devs)
+                    if (d.friendly_name.find("Z2z") == std::string::npos) { symlink = d.symbolic_link; fname = d.friendly_name; break; }
+                if (symlink.empty() && !devs.empty()) { symlink = devs[0].symbolic_link; fname = devs[0].friendly_name; }
+                std::printf("[cam] enumerated %zu devices", devs.size());
+                for (auto& d : devs) std::printf("  [%s]", d.friendly_name.c_str());
+                std::printf("\n");
+                int mw = 1280, mh = 720, mfps = 30;
+                if (!symlink.empty()) {
+                    auto modes = CameraSource::enumerate_modes(symlink);
+                    for (auto& m : modes)
+                        if (m.height <= 1080 && m.fps >= 30) { mw = m.width; mh = m.height; mfps = m.fps; break; }
+                }
+                c.type = CompositionCommand::Type::AddCamera;
+                c.camera_props.symbolic_link = symlink;
+                c.camera_props.friendly_name = fname;
+                c.camera_props.width = mw; c.camera_props.height = mh; c.camera_props.fps = mfps;
+                c.camera_props.mirror_x = true;
+                if (symlink.empty()) {
+                    snprintf(st.status_msg, sizeof(st.status_msg), "%s", tr("camera.no_device"));
+                    st.status_msg_until = ImGui::GetTime() + 4.0;
+                }
+                break;
+            }
+            case 15: {   // 框选区域：主循环 region_confirm 创建（始终新建图层，不覆盖已有桌面层）
+                if (st.region_draft_valid) st.region_confirm = true;
+                else deferred = true;
+                break;
+            }
             default: deferred = true; break;
             }
             if (!deferred) queue.push(c);
@@ -340,6 +390,8 @@ void build_layers_panel(UIState& st, Scene& scene, SceneCollection& collection,
         if (ImGui::MenuItem(tr("add.media"))) open_create_modal(st, scene, 3, tr("add.media"));
         if (ImGui::MenuItem(tr("add.browser"))) open_create_modal(st, scene, 4, tr("add.browser"));
         if (ImGui::MenuItem(tr("add.game_capture"))) open_create_modal(st, scene, 7, tr("add.game_capture"));
+        if (ImGui::MenuItem(tr("add.camera"))) open_create_modal(st, scene, 14, tr("add.camera"));
+        if (ImGui::MenuItem(tr("add.region"))) open_create_modal(st, scene, 15, tr("region.capture_name"));
         if (ImGui::BeginMenu(tr("add.comp"))) {
             bool any = false;
             SceneId cur_id = scene.id;

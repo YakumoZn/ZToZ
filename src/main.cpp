@@ -24,6 +24,10 @@
 #include "audio.h"
 #include "version.h"
 #include "updater.h"
+#include "hotkey_manager.h"
+#include "tray_icon.h"
+#include "region_selector.h"
+#include "mouse_highlight.h"
 
 #include <gdiplus.h>
 #include <mfapi.h>
@@ -46,6 +50,9 @@ using namespace DirectX;
 #define IDI_APP_ICON 101
 
 static bool g_running = true;
+static TrayIcon g_tray;
+static AppSettings* g_settings_ptr = nullptr;
+namespace z2z { HotkeyManager g_hotkeys; MouseHighlight g_mouse_highlight; }
 
 static ID3D11Device* g_dev = nullptr;
 static ID3D11DeviceContext* g_ctx = nullptr;
@@ -55,6 +62,15 @@ static ID3D11Texture2D* g_back_tex = nullptr;
 
 static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (z2z::ui_handle_message(h, m, w, l)) return 0;
+    if (g_tray.handle_message(h, m, w, l)) return 0;   // 托盘消息（含 TaskbarCreated 重建）
+    if (m == WM_HOTKEY) {
+        int i = (int)w - 0x1000;
+        if (i >= 0 && i < 4) g_pending_action = i + 1;
+        return 0;
+    }
+    if (m == WM_CLOSE) {
+        if (g_settings_ptr && g_settings_ptr->close_to_tray) { ShowWindow(h, SW_HIDE); return 0; }
+    }
     if (m == WM_SETICON) {
         HINSTANCE hi = GetModuleHandleW(nullptr);
         if (w == ICON_BIG)
@@ -171,6 +187,17 @@ int main() {
     SetWindowTextW(hwnd, wide_from_utf8(app_window_title()).c_str());
     SetWindowDisplayAffinity(hwnd, settings.hide_from_capture ? WDA_EXCLUDEFROMCAPTURE : WDA_NONE);
 
+    g_settings_ptr = &settings;
+    g_hotkeys.init(hwnd);
+    g_hotkeys.register_hotkey("core.record.toggle", "hotkey.cat_record", "hotkey.record", MOD_CONTROL | MOD_ALT, 'R', (int)HotkeyAction::ToggleRecord);
+    g_hotkeys.register_hotkey("core.record.pause", "hotkey.cat_record", "hotkey.pause", MOD_CONTROL | MOD_ALT, 'P', (int)HotkeyAction::TogglePause);
+    g_hotkeys.register_hotkey("core.capture.screenshot", "hotkey.cat_record", "hotkey.screenshot", MOD_CONTROL | MOD_ALT, 'S', (int)HotkeyAction::Screenshot);
+    g_hotkeys.register_hotkey("core.stream.toggle", "hotkey.cat_stream", "hotkey.stream", MOD_CONTROL | MOD_ALT, 'L', (int)HotkeyAction::ToggleStream);
+    g_hotkeys.apply(settings);
+    g_tray.init(hwnd);
+    g_tray.on_show_window = [hwnd]() { ShowWindow(hwnd, SW_RESTORE); SetForegroundWindow(hwnd); };
+    g_tray.on_quit = [hwnd]() { g_running = false; PostMessageW(hwnd, WM_QUIT, 0, 0); };
+
     Compositor comp;
     if (!comp.init(dev)) return 2;
     ui_init(hwnd, dev, ctx);
@@ -205,6 +232,12 @@ int main() {
 
     Streamer streamer;
     streamer.init(dev);
+
+    // 托盘动态菜单回调（依赖 recorder/streamer 实例）
+    g_tray.on_toggle_record = [&]() { g_pending_action = (int)HotkeyAction::ToggleRecord; };
+    g_tray.on_toggle_stream = [&]() { g_pending_action = (int)HotkeyAction::ToggleStream; };
+    g_tray.query_recording = [&]() { return recorder.recording(); };
+    g_tray.query_streaming = [&]() { return streamer.streaming(); };
 
     // 源注册
     SourceRegistry sources;
@@ -324,6 +357,81 @@ int main() {
             }
         }
 
+        // 热键/托盘挂起动作分发（复用 ui_action_*，与按钮行为 100% 一致）
+        {
+            int action = g_pending_action.exchange(0);
+            if (action != 0) {
+                Scene* sc = collection.active();
+                switch (action) {
+                case 1: ui_action_toggle_record(ui_state, settings, recorder, sc); break;
+                case 2: ui_action_toggle_pause(recorder); break;
+                case 3: ui_action_screenshot(ui_state, settings, scene_tex, canvas_w, canvas_h); break;
+                case 4: ui_action_toggle_stream(ui_state, settings, streamer, sc); break;
+                default: break;
+                }
+            }
+        }
+
+        // 热键录入期间临时注销 + 配置变更重注册
+        {
+            static bool prev_cap = false;
+            bool cap = g_hotkeys_capture.load();
+            if (cap != prev_cap) { if (cap) g_hotkeys.shutdown(); else g_hotkeys.apply(settings); prev_cap = cap; }
+            if (g_hotkeys_dirty.exchange(false)) g_hotkeys.apply(settings);
+        }
+
+        // 托盘 tooltip 动态更新（空闲 / 录制中 / 推流中）
+        {
+            std::wstring tip = L"Z2z";
+            if (recorder.recording()) tip = L"Z2z - REC";
+            if (streamer.streaming()) tip += L" + LIVE";
+            static std::wstring last_tip;
+            if (tip != last_tip) { g_tray.update_tooltip(tip); last_tip = tip; }
+        }
+
+        // 框选区域：选择阶段（阻塞式框选后保留草稿并重开弹窗）
+        if (ui_state.region_pending) {
+            ui_state.region_pending = false;
+            RegionResult rr = select_region();
+            if (rr.valid) { ui_state.region_draft = rr; ui_state.region_draft_valid = true; }
+            ui_state.create_layer_type = 15;
+            ui_state.create_modal_open_pending = true;
+        }
+
+        // 框选区域：确定阶段（始终新建桌面采集图层 + 裁剪，不改场景分辨率）
+        if (ui_state.region_confirm) {
+            ui_state.region_confirm = false;
+            if (ui_state.region_draft_valid && collection.active()) {
+                const RegionResult& rr = ui_state.region_draft;
+                auto l = std::make_shared<Layer>();
+                l->source = capture;
+                l->name = ui_state.create_layer_name[0] ? ui_state.create_layer_name : tr("region.capture_name");
+                l->visible = ui_state.create_layer_visible;
+                CropEffectParams cp;
+                cp.left = rr.left - rr.mon_left;
+                cp.top = rr.top - rr.mon_top;
+                cp.right = (rr.mon_left + rr.mon_w) - rr.right;
+                cp.bottom = (rr.mon_top + rr.mon_h) - rr.bottom;
+                LayerEffect e; e.type = EffectType::Crop; e.enabled = true; e.crop = cp;
+                l->effects.push_back(e);
+                l->w = (float)(rr.right - rr.left);
+                l->h = (float)(rr.bottom - rr.top);
+                if (l->w > canvas_w || l->h > canvas_h) {
+                    const float sa = (float)canvas_w / l->w, sb = (float)canvas_h / l->h;
+                    const float s = (sa < sb) ? sa : sb;
+                    l->w *= s; l->h *= s;
+                }
+                l->x = (canvas_w - l->w) * 0.5f;
+                l->y = (canvas_h - l->h) * 0.5f;
+                collection.active()->add_layer(l);
+            }
+            ui_state.region_draft_valid = false;
+        }
+
+        // 鼠标点击高亮（无钩子边沿检测，涟漪队列供合成器叠加）
+        g_mouse_highlight.enabled = settings.mouse_highlight_enabled;
+        g_mouse_highlight.update();
+
         // 每帧精确结算一次媒体/浏览器源活动状态：收集活动场景及其可见嵌套合成中的所有可见源
         std::unordered_set<MediaSource*> visible_media;
         std::unordered_set<BrowserSource*> visible_browser;
@@ -403,6 +511,8 @@ int main() {
     recorder.shutdown();
     vcam.shutdown();
     streamer.shutdown();
+    g_hotkeys.shutdown();
+    g_tray.shutdown();
     capture->shutdown();
     ui_shutdown();
     for (auto* t : all_textures) t->Release();

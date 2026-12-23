@@ -82,6 +82,24 @@ bool load_settings(AppSettings& s, const wchar_t* path) {
     s.stream_video_bitrate_kbps = j.value("stream_video_bitrate_kbps", 6000);
     s.stream_audio_bitrate_kbps = j.value("stream_audio_bitrate_kbps", 160);
     s.stream_preset_index = j.value("stream_preset_index", 0);
+    s.hotkeys_enabled = j.value("hotkeys_enabled", true);
+    if (j.contains("hotkey_bindings") && j["hotkey_bindings"].is_object()) {
+        for (auto it = j["hotkey_bindings"].begin(); it != j["hotkey_bindings"].end(); ++it) {
+            const json& bj = it.value();
+            HotkeyBinding b;
+            b.mods = (UINT)bj.value("mods", 0);
+            b.vk = (UINT)bj.value("vk", 0);
+            s.hotkey_bindings[it.key()] = b;
+        }
+    } else {
+        // 迁移旧版 4 组字段
+        s.hotkey_bindings["core.record.toggle"] = { (UINT)j.value("hk_record_mods", (int)(MOD_CONTROL | MOD_ALT)), (UINT)j.value("hk_record_vk", (int)'R') };
+        s.hotkey_bindings["core.record.pause"] = { (UINT)j.value("hk_pause_mods", (int)(MOD_CONTROL | MOD_ALT)), (UINT)j.value("hk_pause_vk", (int)'P') };
+        s.hotkey_bindings["core.capture.screenshot"] = { (UINT)j.value("hk_screenshot_mods", (int)(MOD_CONTROL | MOD_ALT)), (UINT)j.value("hk_screenshot_vk", (int)'S') };
+        s.hotkey_bindings["core.stream.toggle"] = { (UINT)j.value("hk_stream_mods", (int)(MOD_CONTROL | MOD_ALT)), (UINT)j.value("hk_stream_vk", (int)'L') };
+    }
+    s.close_to_tray = j.value("close_to_tray", false);
+    s.mouse_highlight_enabled = j.value("mouse_highlight_enabled", false);
     if (j.contains("ui_bottom_h"))        s.ui_bottom_h = j["ui_bottom_h"].get<float>();
     if (j.contains("ui_props_w"))         s.ui_props_w = j["ui_props_w"].get<float>();
     if (j.contains("ui_scenes_w"))        s.ui_scenes_w = j["ui_scenes_w"].get<float>();
@@ -116,6 +134,13 @@ bool save_settings(const AppSettings& s, const wchar_t* path) {
     j["stream_video_bitrate_kbps"] = s.stream_video_bitrate_kbps;
     j["stream_audio_bitrate_kbps"] = s.stream_audio_bitrate_kbps;
     j["stream_preset_index"] = s.stream_preset_index;
+    j["hotkeys_enabled"] = s.hotkeys_enabled;
+    json hb = json::object();
+    for (const auto& kv : s.hotkey_bindings)
+        hb[kv.first] = { {"mods", (int)kv.second.mods}, {"vk", (int)kv.second.vk} };
+    j["hotkey_bindings"] = hb;
+    j["close_to_tray"] = s.close_to_tray;
+    j["mouse_highlight_enabled"] = s.mouse_highlight_enabled;
     j["ui_bottom_h"] = s.ui_bottom_h;
     j["ui_props_w"] = s.ui_props_w;
     j["ui_scenes_w"] = s.ui_scenes_w;

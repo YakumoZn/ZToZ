@@ -4,6 +4,7 @@
 #include "text_source.h"
 #include "media_source.h"
 #include "browser_source.h"
+#include "camera_source.h"
 #include <memory>
 
 namespace z2z {
@@ -245,6 +246,11 @@ void CompositionCommandQueue::drain_into(SceneCollection& collection, SourceRegi
                     b->init(device, l->browser_props);
                     b->name = l->source ? l->source->name : "Browser";
                     copy->source = b;
+                } else if (l->is_camera) {
+                    auto cam = std::make_shared<CameraSource>();
+                    cam->init(device, l->camera_props);
+                    cam->name = l->source ? l->source->name : "Camera";
+                    copy->source = cam;
                 }
                 sc->add_layer(copy);
             }
@@ -335,6 +341,11 @@ void CompositionCommandQueue::drain_into(SceneCollection& collection, SourceRegi
                         b->init(device, ol->browser_props);
                         b->name = ol->source ? ol->source->name : "Browser";
                         nl->source = b;
+                    } else if (ol->is_camera) {
+                        auto cam = std::make_shared<CameraSource>();
+                        cam->init(device, ol->camera_props);
+                        cam->name = ol->source ? ol->source->name : "Camera";
+                        nl->source = cam;
                     }
                     LayerId old_id = ol->id;
                     copy.add_layer(nl);
@@ -555,6 +566,42 @@ void CompositionCommandQueue::drain_into(SceneCollection& collection, SourceRegi
         case CompositionCommand::Type::SetGameCapture: {
             auto l = sc ? sc->layer(c.layer) : nullptr;
             if (l && l->is_game) l->game_props = c.game_props;
+            break;
+        }
+        case CompositionCommand::Type::AddCamera: {
+            if (sc && device) {
+                auto cam = std::make_shared<CameraSource>();
+                cam->init(device, c.camera_props);
+                cam->name = "Camera";
+                auto l = std::make_shared<Layer>();
+                l->source = cam;
+                l->is_camera = true;
+                l->camera_props = c.camera_props;
+                l->name = c.name.empty() ? "Camera" : c.name;
+                l->visible = c.visible;
+                float w = (float)c.camera_props.width, h = (float)c.camera_props.height;
+                if (w < 16.0f) w = 640.0f; if (h < 16.0f) h = 360.0f;
+                if (w > screen_w || h > screen_h) {
+                    float s = (screen_w / w < screen_h / h) ? (screen_w / w) : (screen_h / h);
+                    w *= s; h *= s;
+                }
+                l->w = w; l->h = h;
+                l->x = (screen_w - l->w) * 0.5f;
+                l->y = (screen_h - l->h) * 0.5f;
+                sc->add_layer(l);
+                std::printf("[cam] layer created: %s %dx%d@%d mirror=%d\n",
+                            c.camera_props.symbolic_link.empty() ? "(no device)" : c.camera_props.symbolic_link.c_str(),
+                            c.camera_props.width, c.camera_props.height, c.camera_props.fps,
+                            c.camera_props.mirror_x ? 1 : 0);
+            }
+            break;
+        }
+        case CompositionCommand::Type::SetCameraSource: {
+            auto l = sc ? sc->layer(c.layer) : nullptr;
+            if (l && l->is_camera) {
+                l->camera_props = c.camera_props;
+                if (l->source) static_cast<CameraSource*>(l->source.get())->apply_props(c.camera_props);
+            }
             break;
         }
         case CompositionCommand::Type::SetOpacity: {

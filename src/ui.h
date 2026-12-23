@@ -10,6 +10,7 @@
 #include "history.h"
 #include "audio.h"
 #include "updater.h"
+#include "region_selector.h"
 #include <memory>
 
 namespace z2z {
@@ -59,6 +60,17 @@ struct UIState {
 
     // 推流码显示/隐藏（离开设置窗自动复位隐藏，防直播误开社死）
     bool stream_show_key = false;
+
+    // 热键录入状态：-1 = 未录入，>=0 = 正在录入第 N 项
+    int hk_capturing = -1;
+
+    // 框选区域待处理（控制面板/添加菜单触发，主循环消费）
+    bool region_pending = false;
+
+    // 框选区域弹窗草稿（新建图层弹窗往返保留）
+    RegionResult region_draft;
+    bool region_draft_valid = false;
+    bool region_confirm = false;
 
     // 统一新建图层弹窗（##CreateLayerModal）
     int create_layer_type = -1;          // 0=Null 1=Solid 2=Text 3=Media 4=Browser 5=Display 6=Window 7=Game 8=AudioDesktop 9=AudioMic 10=AudioProcess 11=Comp 12=Image
@@ -127,5 +139,11 @@ void ui_build(UIState& st, SceneCollection& collection, CompositionCommandQueue&
 
 void ui_render(ID3D11DeviceContext* ctx);
 bool ui_handle_message(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+
+// 全局动作封装（控制面板 / 全局热键 / 托盘菜单共用，保证 FFmpeg 弹窗/分辨率跟随/空 URL 校验一致）
+void ui_action_toggle_record(UIState& st, AppSettings& settings, Recorder& recorder, const Scene* scene);
+void ui_action_toggle_pause(Recorder& recorder);
+void ui_action_screenshot(UIState& st, AppSettings& settings, ID3D11Texture2D* scene_tex, int canvas_w, int canvas_h);
+void ui_action_toggle_stream(UIState& st, AppSettings& settings, Streamer& streamer, const Scene* scene);
 
 } // namespace z2z

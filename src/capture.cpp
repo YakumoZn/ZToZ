@@ -2,6 +2,9 @@
 #include <cstdio>
 #include <mutex>
 #include <map>
+#include <vector>
+#include <d3dcompiler.h>
+#pragma comment(lib, "d3dcompiler.lib")
 
 namespace z2z {
 
@@ -57,6 +60,7 @@ void DxgiDesktopCapture::shutdown() {
     running_ = false;
     if (thread_.joinable()) thread_.join();
     release_duplication();
+    release_cursor_rs();
     release_shared_textures();
     release_capture_device();
     consumer_dev_ = nullptr;
@@ -114,14 +118,14 @@ void DxgiDesktopCapture::capture_loop() {
         }
         consecutive_fail = 0;
 
-        // 元数据空帧（仅光标等更新，LastPresentTime==0）：跳过不拷贝
-        if (fi.LastPresentTime.QuadPart == 0) {
-            dup_->ReleaseFrame();
-            continue;
-        }
+        const bool has_new_desktop = (fi.LastPresentTime.QuadPart != 0);
+        const bool cursor_updated = (fi.LastMouseUpdateTime.QuadPart != 0) || (fi.PointerShapeBufferSize > 0);
+        if (capture_cursor_ && (has_new_desktop || cursor_updated)) update_cursor_shape(dup_, fi);
 
         ID3D11Texture2D* desktopTex = nullptr;
-        res->QueryInterface(__uuidof(ID3D11Texture2D), (void**)&desktopTex);
+        if (has_new_desktop) {
+            res->QueryInterface(__uuidof(ID3D11Texture2D), (void**)&desktopTex);
+        }
         res->Release();
         if (desktopTex) {
             D3D11_TEXTURE2D_DESC d{};
@@ -130,12 +134,16 @@ void DxgiDesktopCapture::capture_loop() {
                 std::printf("[capture] desktop frame: %ux%u format=%d\n", d.Width, d.Height, (int)d.Format);
                 logged_frame_info_ = true;
             }
-            // 按实际格式/尺寸重建共享纹理（HDR 等避免 CopyResource 静默失败）
             if (ensure_shared_textures(d.Width, d.Height, d.Format)) {
-                copy_to_shared(desktopTex);
+                ensure_cursor_rs(d.Width, d.Height);
+                composite_cursor(desktopTex);
                 active_ = true;
             }
             desktopTex->Release();
+        } else if (cursor_updated && clean_tex_) {
+            // 仅鼠标移动/形状变化：基于干净桌面重新合成并发布（杜绝光标停住不刷新）
+            composite_cursor(clean_tex_);
+            active_ = true;
         }
         dup_->ReleaseFrame();
     }
@@ -242,7 +250,7 @@ bool DxgiDesktopCapture::ensure_shared_textures(UINT w, UINT h, DXGI_FORMAT form
         td.Format = format;   // 桌面帧实际格式（与 CopyResource 一致）
         td.SampleDesc.Count = 1;
         td.Usage = D3D11_USAGE_DEFAULT;
-        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;   // 供光标合成渲染
         td.MiscFlags = D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
 
         HRESULT hr = devA_->CreateTexture2D(&td, nullptr, &slot.texA);
@@ -297,13 +305,211 @@ void DxgiDesktopCapture::release_capture_device() {
     if (devA_) { devA_->Release(); devA_ = nullptr; }
 }
 
-void DxgiDesktopCapture::copy_to_shared(ID3D11Texture2D* desktopTex) {
-    SharedFrameSlot* slot = swap_.acquire_for_write();
-    if (!slot || !slot->texA) return;   // 三槽在飞 / 未就绪，丢帧
+static const char* kCursorHLSL = R"(
+cbuffer CB : register(b0) {
+    float2 cursorOrigin;
+    float2 cursorSize;
+    int cursorType;   // 0=COLOR 1=MONO 2=MASKED
+    int pad;
+}
+Texture2D cleanTex : register(t0);
+Texture2D cursorTex : register(t1);
+SamplerState samp : register(s0);
+struct VSOut { float4 pos : SV_POSITION; };
+VSOut VS(uint id : SV_VertexID) {
+    VSOut o;
+    float2 p = float2((id == 1) ? 3.0 : -1.0, (id == 2) ? 3.0 : -1.0);
+    o.pos = float4(p, 0.0, 1.0);
+    return o;
+}
+float4 PS(VSOut i) : SV_TARGET {
+    float2 px = i.pos.xy;
+    float4 bg = cleanTex.Load(int3((int)px.x, (int)px.y, 0));
+    float2 rel = px - cursorOrigin;
+    if (rel.x < 0.0 || rel.y < 0.0 || rel.x >= cursorSize.x || rel.y >= cursorSize.y) return bg;
+    float2 cuv = rel / cursorSize;
+    float4 c = cursorTex.Sample(samp, cuv);
+    if (cursorType == 0) {
+        return bg * (1.0 - c.a) + c;   // BGRA straight alpha
+    } else if (cursorType == 1) {
+        if (c.g > 0.5) return (c.r > 0.5) ? float4(1,1,1,1) - bg : float4(1,1,1,1);
+        else return (c.r > 0.5) ? bg : float4(0,0,0,1);
+    } else {
+        if (c.a > 0.5) return float4(bg.rgb + c.rgb, bg.a);   // XOR
+        else return float4(c.rgb, bg.a);                       // cover
+    }
+}
+)";
 
-    slot->mutexA->AcquireSync(SharedTextureSwapChain::kKey, INFINITE);   // 生产者可阻塞
-    ctxA_->CopyResource(slot->texA, desktopTex);                          // GPU 零拷贝
-    slot->mutexA->ReleaseSync(SharedTextureSwapChain::kKey);              // 写入完成
+bool DxgiDesktopCapture::ensure_cursor_rs(UINT w, UINT h) {
+    if (clean_tex_ && width_ == w && height_ == h) return true;
+    release_cursor_rs();
+
+    D3D11_TEXTURE2D_DESC cd{};
+    cd.Width = w; cd.Height = h; cd.MipLevels = 1; cd.ArraySize = 1;
+    cd.Format = format_; cd.SampleDesc.Count = 1;
+    cd.Usage = D3D11_USAGE_DEFAULT;
+    cd.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+    if (FAILED(devA_->CreateTexture2D(&cd, nullptr, &clean_tex_))) return false;
+    devA_->CreateShaderResourceView(clean_tex_, nullptr, &clean_srv_);
+    devA_->CreateRenderTargetView(clean_tex_, nullptr, &clean_rtv_);
+
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = 256; td.Height = 256; td.MipLevels = 1; td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM; td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DYNAMIC; td.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    devA_->CreateTexture2D(&td, nullptr, &cursor_tex_);
+    devA_->CreateShaderResourceView(cursor_tex_, nullptr, &cursor_srv_);
+
+    ID3DBlob* vs = nullptr, * ps = nullptr, * err = nullptr;
+    if (FAILED(D3DCompile(kCursorHLSL, (SIZE_T)strlen(kCursorHLSL), nullptr, nullptr, nullptr, "VS", "vs_4_0", 0, 0, &vs, &err))) { if (err) err->Release(); return false; }
+    if (FAILED(D3DCompile(kCursorHLSL, (SIZE_T)strlen(kCursorHLSL), nullptr, nullptr, nullptr, "PS", "ps_4_0", 0, 0, &ps, &err))) { if (err) err->Release(); vs->Release(); return false; }
+    devA_->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &cursor_vs_);
+    devA_->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &cursor_ps_);
+    vs->Release(); ps->Release();
+
+    D3D11_BUFFER_DESC bd{}; bd.ByteWidth = 32; bd.Usage = D3D11_USAGE_DEFAULT; bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    devA_->CreateBuffer(&bd, nullptr, &cursor_cb_);
+    D3D11_SAMPLER_DESC sd{};
+    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+    sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    devA_->CreateSamplerState(&sd, &cursor_samp_);
+    std::printf("[capture] cursor pipeline OK\n");
+    return true;
+}
+
+void DxgiDesktopCapture::release_cursor_rs() {
+    if (cursor_samp_) { cursor_samp_->Release(); cursor_samp_ = nullptr; }
+    if (cursor_cb_) { cursor_cb_->Release(); cursor_cb_ = nullptr; }
+    if (cursor_ps_) { cursor_ps_->Release(); cursor_ps_ = nullptr; }
+    if (cursor_vs_) { cursor_vs_->Release(); cursor_vs_ = nullptr; }
+    if (cursor_srv_) { cursor_srv_->Release(); cursor_srv_ = nullptr; }
+    if (cursor_tex_) { cursor_tex_->Release(); cursor_tex_ = nullptr; }
+    if (clean_rtv_) { clean_rtv_->Release(); clean_rtv_ = nullptr; }
+    if (clean_srv_) { clean_srv_->Release(); clean_srv_ = nullptr; }
+    if (clean_tex_) { clean_tex_->Release(); clean_tex_ = nullptr; }
+}
+
+void DxgiDesktopCapture::update_cursor_shape(IDXGIOutputDuplication* dup, const DXGI_OUTDUPL_FRAME_INFO& fi) {
+    // 指针位置/可见性无条件读取（首帧也可能有效，不依赖 LastMouseUpdateTime）
+    cursor_pos_x_ = fi.PointerPosition.Position.x;
+    cursor_pos_y_ = fi.PointerPosition.Position.y;
+    cursor_visible_ = fi.PointerPosition.Visible != FALSE;
+    if (fi.PointerShapeBufferSize == 0) return;
+    UINT need = fi.PointerShapeBufferSize;
+    std::vector<uint8_t> buf(need);
+    UINT got = 0;
+    DXGI_OUTDUPL_POINTER_SHAPE_INFO psi{};
+    if (FAILED(dup->GetFramePointerShape(need, buf.data(), &got, &psi))) return;
+
+    cursor_type_ = (int)psi.Type;
+    cursor_w_ = (int)psi.Width; cursor_h_ = (int)psi.Height;
+    cursor_hot_x_ = (int)psi.HotSpot.x; cursor_hot_y_ = (int)psi.HotSpot.y;
+    cursor_pitch_ = psi.Pitch;
+
+    const int w = cursor_w_, h = cursor_h_;
+    if (w <= 0 || h <= 0 || w > 256 || h > 512) { cursor_w_ = cursor_h_ = 0; return; }
+
+    if (psi.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR) {
+        // BGRA → RGBA（R/B 交换），匹配 R8G8B8A8 光标纹理
+        cursor_rgba_.resize((size_t)w * h * 4);
+        for (int row = 0; row < h; ++row) {
+            const uint8_t* s = buf.data() + (size_t)row * cursor_pitch_;
+            uint8_t* px = cursor_rgba_.data() + (size_t)row * w * 4;
+            for (int col = 0; col < w; ++col) {
+                px[col * 4 + 0] = s[col * 4 + 2];   // R
+                px[col * 4 + 1] = s[col * 4 + 1];   // G
+                px[col * 4 + 2] = s[col * 4 + 0];   // B
+                px[col * 4 + 3] = s[col * 4 + 3];   // A
+            }
+        }
+    } else if (psi.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME) {
+        const int half_h = h / 2;   // 上半 AND，下半 XOR
+        cursor_rgba_.resize((size_t)w * h * 4);
+        for (int row = 0; row < half_h; ++row) {
+            const uint8_t* and_row = buf.data() + (size_t)row * cursor_pitch_;
+            const uint8_t* xor_row = buf.data() + (size_t)(row + half_h) * cursor_pitch_;
+            for (int col = 0; col < w; ++col) {
+                const uint8_t andb = (and_row[col / 8] >> (7 - (col % 8))) & 1;
+                const uint8_t xorb = (xor_row[col / 8] >> (7 - (col % 8))) & 1;
+                uint8_t* px = cursor_rgba_.data() + ((size_t)row * w + col) * 4;
+                px[0] = andb ? 255 : 0;
+                px[1] = xorb ? 255 : 0;
+                px[2] = 0; px[3] = 255;
+            }
+        }
+    } else if (psi.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR) {
+        cursor_rgba_.resize((size_t)w * h * 4);
+        for (int row = 0; row < h; ++row) {
+            const uint8_t* src = buf.data() + (size_t)row * cursor_pitch_;
+            for (int col = 0; col < w; ++col) {
+                const uint8_t* s = src + (size_t)col * 4;
+                uint8_t* px = cursor_rgba_.data() + ((size_t)row * w + col) * 4;
+                px[0] = s[0]; px[1] = s[1]; px[2] = s[2];
+                px[3] = (s[3] & 0xFF) ? 255 : 0;
+            }
+        }
+    } else {
+        cursor_w_ = cursor_h_ = 0;
+        return;
+    }
+    cursor_shape_dirty_ = true;
+    std::printf("[capture] cursor shape: type=%u %ux%u hot=(%d,%d)\n",
+                (unsigned)psi.Type, (unsigned)w, (unsigned)h, cursor_hot_x_, cursor_hot_y_);
+}
+
+void DxgiDesktopCapture::composite_cursor(ID3D11Texture2D* src) {
+    SharedFrameSlot* slot = swap_.acquire_for_write();
+    if (!slot || !slot->texA) return;
+    slot->mutexA->AcquireSync(SharedTextureSwapChain::kKey, INFINITE);
+    if (src != clean_tex_) ctxA_->CopyResource(clean_tex_, src);
+    ctxA_->CopyResource(slot->texA, clean_tex_);   // 先拷贝干净桌面，杜绝光标鬼影
+
+    if (capture_cursor_ && cursor_visible_ && cursor_w_ > 0 && cursor_h_ > 0 && cursor_srv_) {
+        if (cursor_shape_dirty_ && !cursor_rgba_.empty()) {
+            D3D11_MAPPED_SUBRESOURCE m{};
+            if (SUCCEEDED(ctxA_->Map(cursor_tex_, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+                for (int row = 0; row < cursor_h_; ++row)
+                    std::memcpy((uint8_t*)m.pData + (size_t)row * m.RowPitch, cursor_rgba_.data() + (size_t)row * cursor_w_ * 4, (size_t)cursor_w_ * 4);
+                ctxA_->Unmap(cursor_tex_, 0);
+            }
+            cursor_shape_dirty_ = false;
+        }
+        ID3D11RenderTargetView* rtv = nullptr;
+        devA_->CreateRenderTargetView(slot->texA, nullptr, &rtv);
+        if (rtv) {
+            struct CB { float origin[2]; float size[2]; int type; int pad; } cb;
+            cb.origin[0] = (float)(cursor_pos_x_ - cursor_hot_x_);
+            cb.origin[1] = (float)(cursor_pos_y_ - cursor_hot_y_);
+            cb.size[0] = (float)cursor_w_; cb.size[1] = (float)cursor_h_;
+            cb.type = cursor_type_; cb.pad = 0;
+            ctxA_->UpdateSubresource(cursor_cb_, 0, nullptr, &cb, 0, 0);
+            ctxA_->OMSetRenderTargets(1, &rtv, nullptr);
+            D3D11_VIEWPORT vp{ 0, 0, (float)width_, (float)height_, 0.0f, 1.0f };
+            ctxA_->RSSetViewports(1, &vp);
+            ctxA_->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+            ctxA_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ctxA_->IASetInputLayout(nullptr);
+            ctxA_->VSSetShader(cursor_vs_, nullptr, 0);
+            ctxA_->PSSetShader(cursor_ps_, nullptr, 0);
+            ctxA_->VSSetConstantBuffers(0, 1, &cursor_cb_);
+            ctxA_->PSSetConstantBuffers(0, 1, &cursor_cb_);
+            ctxA_->PSSetShaderResources(0, 1, &clean_srv_);
+            ctxA_->PSSetShaderResources(1, 1, &cursor_srv_);
+            ctxA_->PSSetSamplers(0, 1, &cursor_samp_);
+            ctxA_->Draw(3, 0);
+            // 显式解绑 RTV 与 SRV，杜绝下一帧 CopyResource 触发 D3D11 hazard
+            ID3D11ShaderResourceView* nulls[2] = { nullptr, nullptr };
+            ctxA_->PSSetShaderResources(0, 2, nulls);
+            ctxA_->OMSetRenderTargets(0, nullptr, nullptr);
+            rtv->Release();
+            static int draw_log = 0;
+            if (draw_log++ < 3) std::printf("[capture] cursor draw: pos=(%d,%d) vis=%d dst=%ux%u\n",
+                                            cursor_pos_x_, cursor_pos_y_, cursor_visible_ ? 1 : 0, width_, height_);
+        }
+    }
+    slot->mutexA->ReleaseSync(SharedTextureSwapChain::kKey);
     swap_.end_write_and_publish(slot);
     if (!first_published_) {
         std::printf("[capture] first frame published\n");

@@ -230,6 +230,14 @@ struct GameCaptureProps {
     bool capture_audio = true;     // 新建游戏采集默认采集该进程音频
 };
 
+// 摄像头源属性（is_camera 时 source 指向 CameraSource；随 .z2z/History 序列化）
+struct CameraProps {
+    std::string symbolic_link;   // 持久化重连唯一标识（防 USB 插拔换序）
+    std::string friendly_name;
+    int width = 1280, height = 720, fps = 30;
+    bool mirror_x = true;        // 水平镜像（默认开，自拍自然）
+};
+
 class Scene;  // 前置声明（供 Layer 的带父级矩阵方法使用）
 
 // 统一图层：同时保存 2D 与 3D 变换。
@@ -267,6 +275,10 @@ struct Layer {
     // 游戏采集图层字段（is_game 时 source 指向 GameCaptureSource）
     bool is_game = false;
     GameCaptureProps game_props;
+
+    // 摄像头图层字段（is_camera 时 source 指向 CameraSource）
+    bool is_camera = false;
+    CameraProps camera_props;
 
     // 嵌套合成图层字段（is_comp 时 source 为空，渲染时读 nested_scene_id 的离屏纹理）
     bool is_comp = false;

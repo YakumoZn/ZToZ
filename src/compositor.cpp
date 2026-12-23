@@ -5,6 +5,7 @@
 #include "browser_source.h"
 #include "window_capture.h"
 #include "game_capture.h"
+#include "mouse_highlight.h"
 #include <d3dcompiler.h>
 #include <algorithm>
 #include <cstdint>
@@ -173,6 +174,31 @@ struct alignas(16) PostCB {
     DirectX::XMFLOAT4 c3;
 };
 static_assert(sizeof(PostCB) % 16 == 0, "PostCB must be 16-byte aligned");
+
+// 鼠标点击高亮圆环（左键暖金 / 右键蓝 / 中键浅绿，抗锯齿环）
+static const char* kHighlightHLSL = R"(
+cbuffer CB : register(b0) {
+    float2 center;
+    float radius;
+    float alpha;
+    float3 color;
+    float thickness;
+}
+struct VSOut { float4 pos : SV_POSITION; };
+VSOut VS(uint id : SV_VertexID) {
+    VSOut o;
+    float2 p = float2((id == 1) ? 3.0 : -1.0, (id == 2) ? 3.0 : -1.0);
+    o.pos = float4(p, 0.0, 1.0);
+    return o;
+}
+float4 PS(VSOut i) : SV_TARGET {
+    float d = length(i.pos.xy - center);
+    float half_w = thickness * 0.5;
+    float ring = 1.0 - smoothstep(half_w - 1.0, half_w + 1.0, abs(d - radius));
+    if (ring <= 0.001) discard;
+    return float4(color * ring * alpha, ring * alpha);   // 预乘 alpha，杜绝环外污染
+}
+)";
 
 // 由 strength 映射 1~5 趟 Kawase（0 = 直通）
 static int blur_passes(float strength) {
@@ -453,12 +479,51 @@ void Compositor::render_scene(ID3D11DeviceContext* ctx, ID3D11RenderTargetView* 
         }
     }
 
+    // 鼠标点击高亮圆环叠加（净画面合成结束、分发到预览/录屏/推流/VCam 前）
+    if (g_mouse_highlight.enabled && post_ps_highlight_ && highlight_cb_) {
+        HMONITOR pm = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+        MONITORINFO mi{ sizeof(mi) };
+        GetMonitorInfoW(pm, &mi);
+        const int mon_w = mi.rcMonitor.right - mi.rcMonitor.left;
+        const int mon_h = mi.rcMonitor.bottom - mi.rcMonitor.top;
+        const int mon_l = mi.rcMonitor.left, mon_t = mi.rcMonitor.top;
+        auto now = std::chrono::steady_clock::now();
+        for (const auto& r : g_mouse_highlight.ripples()) {
+            const double t = std::chrono::duration<double>(now - r.start).count();
+            if (t <= 0.0 || t > 0.35) continue;
+            const float u = (float)(r.pos.x - mon_l) / (float)mon_w;
+            const float v = (float)(r.pos.y - mon_t) / (float)mon_h;
+            if (u < 0.0f || u > 1.0f || v < 0.0f || v > 1.0f) continue;
+            const float cx = u * width, cy = v * height;
+            const float prog = (float)(t / 0.35);
+            const float radius = 8.0f + prog * 22.0f;               // 8px → 30px 缓出
+            const float alpha = 0.85f * (1.0f - prog) * (1.0f - prog);
+            struct HLCB { float c[2]; float radius; float alpha; float col[3]; float th; } cb;
+            cb.c[0] = cx; cb.c[1] = cy; cb.radius = radius; cb.alpha = alpha; cb.th = 3.0f;
+            if (r.button == 0) { cb.col[0] = 1.0f; cb.col[1] = 0.80f; cb.col[2] = 0.20f; }
+            else if (r.button == 1) { cb.col[0] = 0.25f; cb.col[1] = 0.55f; cb.col[2] = 1.0f; }
+            else { cb.col[0] = 0.6f; cb.col[1] = 1.0f; cb.col[2] = 0.6f; }
+            ctx->UpdateSubresource(highlight_cb_, 0, nullptr, &cb, 0, 0);
+            ctx->OMSetBlendState(blend_, nullptr, 0xFFFFFFFF);
+            UINT stride = sizeof(Vertex), off = 0;
+            ctx->IASetVertexBuffers(0, 1, &vb2d_, &stride, &off);
+            ctx->IASetIndexBuffer(ib_, DXGI_FORMAT_R16_UINT, 0);
+            ctx->IASetInputLayout(effect_.input_layout());
+            ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ctx->VSSetShader(post_vs_full_, nullptr, 0);
+            ctx->PSSetShader(post_ps_highlight_, nullptr, 0);
+            ctx->VSSetConstantBuffers(0, 1, &highlight_cb_);
+            ctx->PSSetConstantBuffers(0, 1, &highlight_cb_);
+            ctx->DrawIndexed(6, 0, 0);
+        }
+    }
+
     for (auto* s : active_sources) s->end_read();
 }
 
 bool Compositor::init_post_fx(ID3D11Device* dev) {
     ID3DBlob* vsfull = nullptr, * vsquad = nullptr, * psblit = nullptr, * psblur = nullptr;
-    ID3DBlob* pssg = nullptr, * pssh = nullptr, * pssv = nullptr, * pssc = nullptr, * err = nullptr;
+    ID3DBlob* pssg = nullptr, * pssh = nullptr, * pssv = nullptr, * pssc = nullptr, * hlps = nullptr, * err = nullptr;
     auto compile = [&](const char* entry, const char* target, ID3DBlob** out) -> bool {
         HRESULT hr = D3DCompile(kPostHLSL, (SIZE_T)strlen(kPostHLSL), nullptr, nullptr, nullptr,
                                 entry, target, 0, 0, out, &err);
@@ -488,6 +553,17 @@ bool Compositor::init_post_fx(ID3D11Device* dev) {
     vsfull->Release(); vsquad->Release(); psblit->Release(); psblur->Release();
     pssg->Release(); pssh->Release(); pssv->Release(); pssc->Release();
 
+    // 鼠标点击高亮圆环着色器（仅 PS，复用 post_vs_full_ 全屏 VS）
+    if (SUCCEEDED(D3DCompile(kHighlightHLSL, (SIZE_T)strlen(kHighlightHLSL), nullptr, nullptr, nullptr, "PS", "ps_4_0", 0, 0, &hlps, &err))) {
+        dev->CreatePixelShader(hlps->GetBufferPointer(), hlps->GetBufferSize(), nullptr, &post_ps_highlight_);
+        hlps->Release();
+    }
+    if (err) { err->Release(); err = nullptr; }
+    {
+        D3D11_BUFFER_DESC hb{}; hb.ByteWidth = 32; hb.Usage = D3D11_USAGE_DEFAULT; hb.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        dev->CreateBuffer(&hb, nullptr, &highlight_cb_);
+    }
+
     D3D11_BUFFER_DESC bd{};
     bd.ByteWidth = sizeof(PostCB);
     bd.Usage = D3D11_USAGE_DEFAULT;
@@ -503,6 +579,8 @@ bool Compositor::init_post_fx(ID3D11Device* dev) {
 
 void Compositor::shutdown_post_fx() {
     if (post_sampler_) post_sampler_->Release();
+    if (highlight_cb_) highlight_cb_->Release();
+    if (post_ps_highlight_) post_ps_highlight_->Release();
     if (post_cb_) post_cb_->Release();
     if (post_ps_shadow_comp_) post_ps_shadow_comp_->Release();
     if (post_ps_shadow_blur_v_) post_ps_shadow_blur_v_->Release();

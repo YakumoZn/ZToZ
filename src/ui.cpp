@@ -79,6 +79,20 @@ bool ui_init(HWND hwnd, ID3D11Device* dev, ID3D11DeviceContext* ctx) {
         style.WindowRounding = 0.0f;
         style.Colors[ImGuiCol_WindowBg].w = 1.0f;
     }
+    // 全局柔和圆角 + 扁平现代感（OBS 风格）
+    {
+        ImGuiStyle& s = ImGui::GetStyle();
+        s.FrameRounding = 4.0f;
+        s.ChildRounding = 6.0f;
+        s.PopupRounding = 5.0f;
+        s.ScrollbarRounding = 6.0f;
+        s.GrabRounding = 4.0f;
+        s.TabRounding = 4.0f;
+        s.FrameBorderSize = 0.0f;
+        s.ScrollbarSize = 10.0f;
+        s.FramePadding = ImVec2(8, 5);
+        s.ItemSpacing = ImVec2(8, 6);
+    }
     const char* font_path = "C:\\Windows\\Fonts\\msyh.ttc";
     if (GetFileAttributesA(font_path) == INVALID_FILE_ATTRIBUTES) {
         io.Fonts->AddFontDefault();
@@ -290,6 +304,68 @@ void build_scenes_panel(UIState& st, SceneCollection& collection, CompositionCom
     ImGui::End();
 }
 
+// ---- 全局动作封装（控制面板 / 全局热键 / 托盘菜单共用，行为 100% 一致）----
+void ui_action_toggle_record(UIState& st, AppSettings& settings, Recorder& recorder, const Scene* scene) {
+    if (recorder.recording()) { recorder.stop(); return; }
+    if (settings.recording_backend == 1 && resolve_ffmpeg_path(settings.ffmpeg_path).empty()) {
+        st.show_ffmpeg_modal = true;
+        st.ffmpeg_modal_open_pending = true;
+        return;
+    }
+    AppSettings eff = settings;
+    if (settings.follow_scene_resolution && scene) {
+        eff.canvas_width = scene->width; eff.canvas_height = scene->height; eff.fps = scene->fps;
+    }
+    std::wstring path = make_recording_path(eff);
+    if (!recorder.start(path.c_str(), eff)) {
+        snprintf(st.status_msg, sizeof(st.status_msg), "%s", tr("rec.err_start"));
+        st.status_msg_until = ImGui::GetTime() + 4.0;
+        st.rec_error_msg = recorder.last_error();
+        st.show_rec_error = true;
+    }
+}
+
+void ui_action_toggle_pause(Recorder& recorder) { recorder.toggle_pause(); }
+
+void ui_action_screenshot(UIState& st, AppSettings& settings, ID3D11Texture2D* scene_tex, int canvas_w, int canvas_h) {
+    std::wstring dir = recordings_dir(settings);
+    std::time_t t = std::time(nullptr);
+    std::tm tm{};
+    localtime_s(&tm, &t);
+    wchar_t ts[64] = {};
+    swprintf(ts, 64, L"%04d-%02d-%02d_%02d-%02d-%02d",
+             tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
+    std::wstring path = dir + L"\\screenshot_" + ts + L".png";
+    if (save_screenshot_png(g_ctx, scene_tex, (UINT)canvas_w, (UINT)canvas_h, path.c_str())) {
+        snprintf(st.status_msg, sizeof(st.status_msg), "%s", tr("rec.screenshot_saved"));
+        st.status_msg_until = ImGui::GetTime() + 3.0;
+        std::printf("[ui] screenshot saved: %ls\n", path.c_str());
+    }
+}
+
+void ui_action_toggle_stream(UIState& st, AppSettings& settings, Streamer& streamer, const Scene* scene) {
+    StreamState ss = streamer.state();
+    if (ss != StreamState::Idle && ss != StreamState::Error) { streamer.stop(); return; }
+    if (resolve_ffmpeg_path(settings.ffmpeg_path).empty()) {
+        st.show_ffmpeg_modal = true;
+        st.ffmpeg_modal_open_pending = true;
+        return;
+    }
+    if (settings.rtmp_url.empty()) {
+        snprintf(st.status_msg, sizeof(st.status_msg), "%s", tr("stream.err_no_url"));
+        st.status_msg_until = ImGui::GetTime() + 4.0;
+        st.settings_page = 5;
+        st.settings_backup = settings;
+        st.show_settings = true;
+        return;
+    }
+    if (!streamer.start(settings, scene)) {
+        snprintf(st.status_msg, sizeof(st.status_msg), "%s: %s",
+                 tr("stream.err_start"), streamer.last_error().c_str());
+        st.status_msg_until = ImGui::GetTime() + 4.0;
+    }
+}
+
 // ---- Controls ----
 void build_controls_panel(Recorder& recorder, VcamOutput& vcam, Streamer& streamer,
                           AppSettings& settings, UIState& st,
@@ -297,28 +373,7 @@ void build_controls_panel(Recorder& recorder, VcamOutput& vcam, Streamer& stream
     ImGui::Begin(win_title("panel.controls", "PanelControls").c_str(), &st.show_controls);
 
     if (!recorder.recording()) {
-        if (ImGui::Button(tr("rec.start"), ImVec2(-1.0f, 0.0f))) {
-            // 仅 FFmpeg 回退后端才校验 ffmpeg；原生 Media Foundation 免 FFmpeg 直录
-            if (settings.recording_backend == 1 && resolve_ffmpeg_path(settings.ffmpeg_path).empty()) {
-                st.show_ffmpeg_modal = true;
-                st.ffmpeg_modal_open_pending = true;   // 延迟到弹窗构建时 OpenPopup
-            } else {
-                AppSettings eff = settings;
-                if (settings.follow_scene_resolution && scene) {
-                    eff.canvas_width = scene->width;
-                    eff.canvas_height = scene->height;
-                    eff.fps = scene->fps;
-                }
-                std::wstring path = make_recording_path(eff);
-                if (!recorder.start(path.c_str(), eff)) {
-                    const std::string& err = recorder.last_error();
-                    snprintf(st.status_msg, sizeof(st.status_msg), "%s", tr("rec.err_start"));
-                    st.status_msg_until = ImGui::GetTime() + 4.0;
-                    st.rec_error_msg = err;
-                    st.show_rec_error = true;
-                }
-            }
-        }
+        if (ImGui::Button(tr("rec.start"), ImVec2(-1.0f, 0.0f))) ui_action_toggle_record(st, settings, recorder, scene);
     } else {
         if (recorder.paused()) {
             ImGui::TextColored(ImVec4(1.0f, 0.9f, 0.3f, 1.0f), "%s  %.1fs",
@@ -340,10 +395,10 @@ void build_controls_panel(Recorder& recorder, VcamOutput& vcam, Streamer& stream
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.42f, 0.90f, 1.0f));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.26f, 0.52f, 1.0f, 1.0f));
         ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.14f, 0.32f, 0.80f, 1.0f));
-        if (ImGui::Button(tr("rec.stop"), ImVec2(stop_w, 0.0f))) recorder.stop();
+        if (ImGui::Button(tr("rec.stop"), ImVec2(stop_w, 0.0f))) ui_action_toggle_record(st, settings, recorder, scene);
         ImGui::PopStyleColor(3);
         ImGui::SameLine();
-        if (ImGui::Button("##pause", ImVec2(btn_w, 0.0f))) recorder.toggle_pause();
+        if (ImGui::Button("##pause", ImVec2(btn_w, 0.0f))) ui_action_toggle_pause(recorder);
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", recorder.paused() ? tr("rec.resume") : tr("rec.pause"));
         ImDrawList* dl = ImGui::GetWindowDrawList();
         ImVec2 pmin = ImGui::GetItemRectMin(), pmax = ImGui::GetItemRectMax();
@@ -361,27 +416,12 @@ void build_controls_panel(Recorder& recorder, VcamOutput& vcam, Streamer& stream
     {
         StreamState ss = streamer.state();
         if (ss == StreamState::Idle || ss == StreamState::Error) {
-            if (ImGui::Button(tr("stream.start"), ImVec2(-1.0f, 0.0f))) {
-                if (resolve_ffmpeg_path(settings.ffmpeg_path).empty()) {
-                    st.show_ffmpeg_modal = true;   // 缺失 FFmpeg：复用引导弹窗
-                    st.ffmpeg_modal_open_pending = true;
-                } else if (settings.rtmp_url.empty()) {
-                    snprintf(st.status_msg, sizeof(st.status_msg), "%s", tr("stream.err_no_url"));
-                    st.status_msg_until = ImGui::GetTime() + 4.0;
-                    st.settings_page = 5;          // 定位到「推流」页签
-                    st.settings_backup = settings;
-                    st.show_settings = true;
-                } else if (!streamer.start(settings, scene)) {
-                    snprintf(st.status_msg, sizeof(st.status_msg), "%s: %s",
-                             tr("stream.err_start"), streamer.last_error().c_str());
-                    st.status_msg_until = ImGui::GetTime() + 4.0;
-                }
-            }
+            if (ImGui::Button(tr("stream.start"), ImVec2(-1.0f, 0.0f))) ui_action_toggle_stream(st, settings, streamer, scene);
         } else {
             ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.85f, 0.30f, 0.10f, 1.0f));
             ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(1.0f, 0.42f, 0.16f, 1.0f));
             ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.70f, 0.22f, 0.08f, 1.0f));
-            if (ImGui::Button(tr("stream.stop"), ImVec2(-1.0f, 0.0f))) streamer.stop();
+            if (ImGui::Button(tr("stream.stop"), ImVec2(-1.0f, 0.0f))) ui_action_toggle_stream(st, settings, streamer, scene);
             ImGui::PopStyleColor(3);
         }
     }
@@ -412,21 +452,7 @@ void build_controls_panel(Recorder& recorder, VcamOutput& vcam, Streamer& stream
     }
 
     // 截屏
-    if (ImGui::Button(tr("rec.screenshot"), ImVec2(-1.0f, 0.0f))) {
-        std::wstring dir = recordings_dir(settings);
-        std::time_t t = std::time(nullptr);
-        std::tm tm{};
-        localtime_s(&tm, &t);
-        wchar_t ts[64] = {};
-        swprintf(ts, 64, L"%04d-%02d-%02d_%02d-%02d-%02d",
-                 tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
-        std::wstring path = dir + L"\\screenshot_" + ts + L".png";
-        if (save_screenshot_png(g_ctx, scene_tex, (UINT)canvas_w, (UINT)canvas_h, path.c_str())) {
-            snprintf(st.status_msg, sizeof(st.status_msg), "%s", tr("rec.screenshot_saved"));
-            st.status_msg_until = ImGui::GetTime() + 3.0;
-            std::printf("[ui] screenshot saved: %ls\n", path.c_str());
-        }
-    }
+    if (ImGui::Button(tr("rec.screenshot"), ImVec2(-1.0f, 0.0f))) ui_action_screenshot(st, settings, scene_tex, canvas_w, canvas_h);
 
     ImGui::Separator();
 
@@ -910,13 +936,13 @@ static void setup_default_dock_layout(ImGuiID dockspace_id, const ImVec2& size) 
     ImGui::DockBuilderSetNodeSize(dockspace_id, size);
 
     ImGuiID main_id = dockspace_id;
-    ImGuiID right_id = ImGui::DockBuilderSplitNode(main_id, ImGuiDir_Right, 0.25f, nullptr, &main_id);
-    ImGuiID bottom_id = ImGui::DockBuilderSplitNode(main_id, ImGuiDir_Down, 0.30f, nullptr, &main_id);
-    // 底部四栏初始比例：Scenes 16% | Layers 42% | Mixer 24% | Controls 18%
-    ImGuiID scenes_id = ImGui::DockBuilderSplitNode(bottom_id, ImGuiDir_Left, 0.16f, nullptr, &bottom_id);
-    ImGuiID layers_id = ImGui::DockBuilderSplitNode(bottom_id, ImGuiDir_Left, 0.50f, nullptr, &bottom_id);
-    ImGuiID mixer_id = ImGui::DockBuilderSplitNode(bottom_id, ImGuiDir_Left, 0.5714f, nullptr, &bottom_id);
-    ImGuiID controls_id = bottom_id;
+    ImGuiID right_id = ImGui::DockBuilderSplitNode(main_id, ImGuiDir_Right, 0.225f, nullptr, &main_id);   // 属性 22.5% | 预览 77.5%
+    ImGuiID bottom_id = ImGui::DockBuilderSplitNode(main_id, ImGuiDir_Down, 0.32f, nullptr, &main_id);     // 底部 32% | 顶部 68%
+    // 底部四栏：场景 17.5% | 图层 42.4% | 混音器 19.5% | 控制 20.6%
+    ImGuiID scenes_id = ImGui::DockBuilderSplitNode(bottom_id, ImGuiDir_Left, 0.175f, nullptr, &bottom_id);
+    ImGuiID controls_id = ImGui::DockBuilderSplitNode(bottom_id, ImGuiDir_Right, 0.25f, nullptr, &bottom_id);
+    ImGuiID mixer_id = ImGui::DockBuilderSplitNode(bottom_id, ImGuiDir_Right, 0.315f, nullptr, &bottom_id);
+    ImGuiID layers_id = bottom_id;
 
     ImGui::DockBuilderDockWindow(win_title("panel.preview", "PanelPreview").c_str(), main_id);
     ImGui::DockBuilderDockWindow(win_title("panel.properties", "PanelProperties").c_str(), right_id);

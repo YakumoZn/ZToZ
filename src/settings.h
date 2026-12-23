@@ -1,5 +1,6 @@
 #pragma once
 #include <string>
+#include <map>
 #include <Windows.h>
 
 // 旧 SDK 未声明该常量（需 _WIN32_WINNT >= 0x0A00），手动补定义
@@ -8,6 +9,9 @@
 #endif
 
 namespace z2z {
+
+// 热键绑定（mods = MOD_CONTROL|MOD_ALT|...；vk = 虚拟键码，0 = 未绑定）
+struct HotkeyBinding { UINT mods = 0; UINT vk = 0; };
 
 // 全局设置，持久化到 config.json
 struct AppSettings {
@@ -44,6 +48,16 @@ struct AppSettings {
     int stream_video_bitrate_kbps = 6000;
     int stream_audio_bitrate_kbps = 160;
     int stream_preset_index = 0;      // 预留：自定义 / B站 / Twitch / YouTube
+
+    // 全局热键（仅存 config.json）
+    bool hotkeys_enabled = true;
+    std::map<std::string, HotkeyBinding> hotkey_bindings;   // id -> (mods, vk)，含未注册未知 ID（向后兼容保留）
+
+    // 系统托盘
+    bool close_to_tray = false;       // 关闭窗口缩到托盘（默认关，保持直接退出）
+
+    // 鼠标点击高亮（无钩子，默认关）
+    bool mouse_highlight_enabled = false;
 
     // UI 布局（像素，拖拽分割条持久化）
     float ui_bottom_h = 220.0f;       // 底部工作区高度

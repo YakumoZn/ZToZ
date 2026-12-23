@@ -3,6 +3,7 @@
 #include "output.h"
 #include "vcam_output.h"
 #include "streamer.h"
+#include "hotkey_manager.h"
 #include "ffmpeg_installer.h"
 #include <shellapi.h>
 #include <cstring>
@@ -53,29 +54,177 @@ bool SliderWithInputFloat(const char* label, float* v, float vmin, float vmax, c
     return changed;
 }
 
+// 热键 (mods, vk) → 可读字符串
+static std::string hk_to_string(UINT mods, UINT vk) {
+    if (vk == 0) return tr("hotkey.none");
+    std::string s;
+    if (mods & MOD_CONTROL) s += "Ctrl+";
+    if (mods & MOD_ALT) s += "Alt+";
+    if (mods & MOD_SHIFT) s += "Shift+";
+    if (mods & MOD_WIN) s += "Win+";
+    if (vk >= 'A' && vk <= 'Z') s += (char)vk;
+    else if (vk >= '0' && vk <= '9') s += (char)vk;
+    else if (vk >= VK_F1 && vk <= VK_F12) s += "F" + std::to_string(vk - VK_F1 + 1);
+    else s += "VK_" + std::to_string(vk);
+    return s;
+}
+
+// 热键页签（全宽渲染，脱离外层 ##settings_tbl 双列表，杜绝左侧空白死区）
+static void draw_hotkeys_tab(UIState& st, AppSettings& settings) {
+    ImGui::Checkbox(tr("hotkey.enabled"), &settings.hotkeys_enabled);
+    ImGui::SameLine();
+    static char hk_name_filter[64] = {};
+    const float reset_w = ImGui::CalcTextSize(tr("hotkey.reset_all")).x + ImGui::GetStyle().FramePadding.x * 2.0f + 8.0f;
+    float filter_w = ImGui::GetContentRegionAvail().x - reset_w - ImGui::GetStyle().ItemSpacing.x;
+    if (filter_w < 60.0f) filter_w = 60.0f;
+    ImGui::SetNextItemWidth(filter_w);
+    ImGui::InputTextWithHint("##hkname", tr("hotkey.filter_hint"), hk_name_filter, sizeof(hk_name_filter));
+    ImGui::SameLine();
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.20f, 0.24f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.28f, 0.28f, 0.34f, 1.0f));
+    if (ImGui::Button(tr("hotkey.reset_all"))) { g_hotkeys.reset_all(); g_hotkeys_dirty = true; }
+    ImGui::PopStyleColor(2);
+    ImGui::Dummy(ImVec2(0, 8.0f));
+
+    ImGui::BeginChild("##hkls", ImVec2(0, 0), ImGuiChildFlags_Borders);
+    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(8, 6));
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 3.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
+    if (ImGui::BeginTable("##HotkeyTable", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_NoSavedSettings)) {
+        ImGui::TableSetupColumn("##hname", ImGuiTableColumnFlags_WidthFixed, 125.0f);
+        ImGui::TableSetupColumn("##hkey", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("##hact", ImGuiTableColumnFlags_WidthFixed, 104.0f);
+
+        auto& entries = g_hotkeys.entries();
+        std::string last_cat;
+        for (size_t idx = 0; idx < entries.size(); ++idx) {
+            const HotkeyEntry& e = entries[idx];
+            const std::string label = tr(e.label_key.c_str());
+            const std::string cat = tr(e.category_key.c_str());
+            if (hk_name_filter[0]) {
+                if ((label + " " + cat).find(hk_name_filter) == std::string::npos) continue;
+            }
+            if (e.category_key != last_cat) {
+                last_cat = e.category_key;
+                ImGui::TableNextRow();
+                ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0, ImGui::GetColorU32(ImVec4(0.22f, 0.22f, 0.26f, 1.0f)));
+                ImGui::TableSetColumnIndex(0);
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.85f, 0.88f, 0.95f, 1.0f));
+                ImGui::Text("%s", cat.c_str());
+                ImGui::PopStyleColor();
+            }
+            ImGui::PushID(e.id.c_str());
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
+            {
+                const float tw = ImGui::CalcTextSize(label.c_str()).x;
+                const float cw = ImGui::GetColumnWidth();
+                ImGui::SetCursorPosX(ImGui::GetCursorPosX() + cw - tw - ImGui::GetStyle().CellPadding.x);
+                ImGui::Text("%s", label.c_str());
+            }
+
+            ImGui::TableSetColumnIndex(1);
+            {
+                const bool capturing = ((int)idx == st.hk_capturing);
+                ImVec4 base = ImVec4(0.15f, 0.15f, 0.18f, 1.0f);
+                ImVec4 border = ImVec4(0.30f, 0.30f, 0.34f, 1.0f);
+                if (capturing) { base = ImVec4(0.13f, 0.24f, 0.38f, 1.0f); border = ImVec4(0.35f, 0.60f, 0.95f, 1.0f); }
+                else if (e.conflict_system) { border = ImVec4(0.90f, 0.30f, 0.20f, 1.0f); }
+                else if (e.conflict_in_app) { border = ImVec4(0.90f, 0.65f, 0.20f, 1.0f); }
+                ImGui::PushStyleColor(ImGuiCol_Button, base);
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(base.x + 0.06f, base.y + 0.06f, base.z + 0.06f, 1.0f));
+                ImGui::PushStyleColor(ImGuiCol_Border, border);
+                ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(0.05f, 0.5f));
+                std::string slot_str = capturing ? tr("hotkey.capture_hint")
+                                    : (e.vk == 0 ? tr("hotkey.none") : hk_to_string(e.mods, e.vk));
+                if (ImGui::Button(slot_str.c_str(), ImVec2(-FLT_MIN, 0))) {
+                    if (!capturing) { st.hk_capturing = (int)idx; g_hotkeys_capture = true; }
+                }
+                ImGui::PopStyleVar();
+                ImGui::PopStyleColor(3);
+                if (ImGui::IsItemHovered()) {
+                    if (e.conflict_system) ImGui::SetTooltip("%s", tr("hotkey.conflict_system"));
+                    else if (e.conflict_in_app) ImGui::SetTooltip("%s: %s", tr("hotkey.conflict_in_app"), tr(e.conflict_with.c_str()));
+                }
+            }
+
+            ImGui::TableSetColumnIndex(2);
+            {
+                const bool is_default = (e.mods == e.default_mods && e.vk == e.default_vk);
+                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.20f, 0.24f, 1.0f));
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.30f, 0.32f, 0.40f, 1.0f));
+                if (is_default) ImGui::BeginDisabled();
+                if (ImGui::SmallButton(tr("hotkey.set_default"))) { g_hotkeys.reset_entry(e.id); g_hotkeys_dirty = true; }
+                if (is_default) ImGui::EndDisabled();
+                ImGui::SameLine();
+                if (e.vk == 0) ImGui::BeginDisabled();
+                if (ImGui::SmallButton(tr("hotkey.clear"))) { g_hotkeys.clear_entry(e.id); g_hotkeys_dirty = true; }
+                if (e.vk == 0) ImGui::EndDisabled();
+                ImGui::PopStyleColor(2);
+            }
+            ImGui::PopID();
+        }
+        ImGui::EndTable();
+    }
+    ImGui::PopStyleVar(3);
+    ImGui::EndChild();
+
+    if (st.hk_capturing >= 0) {
+        if (ImGui::IsKeyPressed(ImGuiKey_Escape)) { st.hk_capturing = -1; g_hotkeys_capture = false; g_hotkeys_dirty = true; }
+        else {
+            UINT m = 0;
+            if (GetKeyState(VK_CONTROL) & 0x8000) m |= MOD_CONTROL;
+            if (GetKeyState(VK_MENU) & 0x8000) m |= MOD_ALT;
+            if (GetKeyState(VK_SHIFT) & 0x8000) m |= MOD_SHIFT;
+            if ((GetKeyState(VK_LWIN) & 0x8000) || (GetKeyState(VK_RWIN) & 0x8000)) m |= MOD_WIN;
+            for (int k = 0x08; k <= 0xFE; ++k) {
+                if (k == VK_CONTROL || k == VK_MENU || k == VK_SHIFT || k == VK_LWIN || k == VK_RWIN) continue;
+                if (GetAsyncKeyState(k) & 0x8000) {
+                    if ((size_t)st.hk_capturing < g_hotkeys.entries().size())
+                        g_hotkeys.set_binding(g_hotkeys.entries()[st.hk_capturing].id, m, (UINT)k);
+                    st.hk_capturing = -1; g_hotkeys_capture = false; g_hotkeys_dirty = true;
+                    break;
+                }
+            }
+        }
+    }
+}
+
 void build_settings_modal(UIState& st, AppSettings& settings, Recorder& recorder, VcamOutput& vcam,
                           Streamer& streamer,
                           const Scene* scene, const std::shared_ptr<UpdateInfo>& update_info) {
     if (!st.show_settings) return;
     bool open = true;
-    ImGui::SetNextWindowSize(ImVec2(700, 320), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(760, 520), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSizeConstraints(ImVec2(760, 500), ImVec2(FLT_MAX, FLT_MAX));
     if (ImGui::Begin(win_title("settings.title", "SettingsWindow").c_str(), &open,
                      ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoCollapse)) {
         bool recording = recorder.recording();
 
-        ImGui::BeginChild("##nav", ImVec2(110, 260));
+        const float footer_h = 40.0f;   // 底部 确定/取消/应用 栏
+        float content_h = ImGui::GetContentRegionAvail().y - footer_h;
+        if (content_h < 120.0f) content_h = 120.0f;
+
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.10f, 0.10f, 0.12f, 1.0f));
+        ImGui::BeginChild("##nav", ImVec2(140, content_h));
         if (ImGui::Selectable(tr("settings.general"), st.settings_page == 0)) st.settings_page = 0;
         if (ImGui::Selectable(tr("settings.video"), st.settings_page == 1)) st.settings_page = 1;
         if (ImGui::Selectable(tr("settings.output"), st.settings_page == 2)) st.settings_page = 2;
         if (ImGui::Selectable(tr("settings.audio"), st.settings_page == 3)) st.settings_page = 3;
         if (ImGui::Selectable(tr("settings.vcam"), st.settings_page == 4)) st.settings_page = 4;
         if (ImGui::Selectable(tr("settings.stream"), st.settings_page == 5)) st.settings_page = 5;
+        if (ImGui::Selectable(tr("settings.hotkeys"), st.settings_page == 6)) st.settings_page = 6;
         ImGui::EndChild();
-        ImGui::SameLine();
+        ImGui::PopStyleColor();
+        ImGui::SameLine(0.0f, 12.0f);   // 左栏与右栏间距
 
-        // 统一两栏：左标签列固定 175px，右控件列 Stretch
-        ImGui::BeginChild("##content", ImVec2(560, 260));
-        if (ImGui::BeginTable("##settings_tbl", 2, ImGuiTableFlags_SizingStretchProp)) {
+        // 离开热键页时自动结束录入，恢复全局热键注册
+        if (st.hk_capturing >= 0 && st.settings_page != 6) { st.hk_capturing = -1; g_hotkeys_capture = false; }
+
+        // 统一两栏：左标签列固定 175px，右控件列 Stretch（内容区吃满剩余宽度）
+        ImGui::BeginChild("##content", ImVec2(ImGui::GetContentRegionAvail().x, content_h));
+        if (st.settings_page != 6) {
+        if (ImGui::BeginTable("##settings_tbl", 2, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_NoSavedSettings)) {
             ImGui::TableSetupColumn("##lbl", ImGuiTableColumnFlags_WidthFixed, 175.0f);
             ImGui::TableSetupColumn("##ctl", ImGuiTableColumnFlags_WidthStretch);
 
@@ -123,6 +272,12 @@ void build_settings_modal(UIState& st, AppSettings& settings, Recorder& recorder
                     st.pending_language = settings.language;   // 延迟到帧首 i18n_load，避免帧中失效 tr() 指针
                     SetWindowTextW(g_hwnd, wide_from_utf8(app_window_title()).c_str());
                 }
+
+                prop_cell(tr("settings.close_to_tray"));
+                ImGui::Checkbox("##closetray", &settings.close_to_tray);
+
+                prop_cell(tr("settings.mouse_highlight"));
+                ImGui::Checkbox("##mousehl", &settings.mouse_highlight_enabled);
             } else if (st.settings_page == 1) {
                 if (recording) {
                     ImGui::TextColored(ImVec4(1, 0.3f, 0.3f, 1), "%s", tr("settings.recording_locked"));
@@ -158,7 +313,7 @@ void build_settings_modal(UIState& st, AppSettings& settings, Recorder& recorder
                 int bidx = settings.recording_backend == 1 ? 1 : 0;
                 if (ImGui::Combo("##rbackend", &bidx, backends, 2)) settings.recording_backend = bidx;
                 SliderWithInputInt(tr("settings.record_bitrate"), &settings.record_video_bitrate_kbps, 2000, 50000);
-                ImGui::TextDisabled("%s", tr("settings.record_backend_hint"));
+                ImGui::TextWrapped("%s", tr("settings.record_backend_hint"));
                 if (recording) ImGui::EndDisabled();
 
                 if (recording) {
@@ -322,34 +477,50 @@ void build_settings_modal(UIState& st, AppSettings& settings, Recorder& recorder
                     settings.stream_audio_bitrate_kbps = vals[saidx];
                 }
 
-                ImGui::TextDisabled("%s", tr("stream.hint"));
+                ImGui::TextWrapped("%s", tr("stream.hint"));
 
                 if (streaming) ImGui::EndDisabled();
             }
             ImGui::EndTable();
         }
+        } else {
+            draw_hotkeys_tab(st, settings);
+        }
         ImGui::EndChild();
 
-        if (ImGui::Button(tr("settings.ok"))) {
-            save_settings(settings, settings_path().c_str());
-            apply_settings(settings);
-            st.stream_show_key = false;
-            st.show_settings = false;
-        }
-        ImGui::SameLine();
-        if (ImGui::Button(tr("settings.cancel"))) {
-            settings = st.settings_backup;
-            st.stream_show_key = false;
-            st.show_settings = false;
-        }
-        ImGui::SameLine();
-        if (ImGui::Button(tr("settings.apply"))) {
-            save_settings(settings, settings_path().c_str());
-            apply_settings(settings);
+        // 底部按钮栏（右对齐贴底，顺序 确定 | 取消 | 应用）
+        {
+            float bw = 0.0f;
+            const char* bl[3] = { tr("settings.ok"), tr("settings.cancel"), tr("settings.apply") };
+            for (int i = 0; i < 3; ++i) bw += ImGui::CalcTextSize(bl[i]).x + ImGui::GetStyle().FramePadding.x * 2.0f;
+            bw += ImGui::GetStyle().ItemSpacing.x * 2.0f;
+            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - bw);
+
+            if (ImGui::Button(tr("settings.ok"))) {
+                g_hotkeys.store_bindings(settings);
+                save_settings(settings, settings_path().c_str());
+                apply_settings(settings);
+                st.stream_show_key = false;
+                st.hk_capturing = -1; g_hotkeys_capture = false;
+                st.show_settings = false;
+            }
+            ImGui::SameLine();
+            if (ImGui::Button(tr("settings.cancel"))) {
+                settings = st.settings_backup;
+                st.stream_show_key = false;
+                st.hk_capturing = -1; g_hotkeys_capture = false;
+                st.show_settings = false;
+            }
+            ImGui::SameLine();
+            if (ImGui::Button(tr("settings.apply"))) {
+                g_hotkeys.store_bindings(settings);
+                save_settings(settings, settings_path().c_str());
+                apply_settings(settings);
+            }
         }
         ImGui::End();
     }
-    if (!open) { settings = st.settings_backup; st.stream_show_key = false; st.show_settings = false; }
+    if (!open) { settings = st.settings_backup; st.stream_show_key = false; st.hk_capturing = -1; g_hotkeys_capture = false; st.show_settings = false; }
 }
 
 void build_update_modal(UIState& st, AppSettings& settings, const std::shared_ptr<UpdateInfo>& update_info) {
@@ -366,8 +537,8 @@ void build_update_modal(UIState& st, AppSettings& settings, const std::shared_pt
     ImGui::OpenPopup(tr("update.title"));
     bool open = true;
     if (ImGui::BeginPopupModal(tr("update.title"), &open, ImGuiWindowFlags_AlwaysAutoResize)) {
-        ImGui::Text("%s", tr("update.current"), kAppVersion);
-        ImGui::Text("%s", tr("update.new"), up.version.c_str());
+        ImGui::Text(tr("update.current"), kAppVersion);
+        ImGui::Text(tr("update.new"), up.version.c_str());
         ImGui::BeginChild("##update_body", ImVec2(420.0f, 180.0f), true);
         ImGui::TextWrapped("%s", up.body.c_str());
         ImGui::EndChild();

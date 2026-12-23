@@ -45,13 +45,35 @@ private:
     bool ensure_shared_textures(UINT w, UINT h, DXGI_FORMAT format);
     void release_shared_textures();
     void release_capture_device();
-    void copy_to_shared(ID3D11Texture2D* desktopTex);
+    // 光标合成
+    bool ensure_cursor_rs(UINT w, UINT h);
+    void release_cursor_rs();
+    void update_cursor_shape(IDXGIOutputDuplication* dup, const DXGI_OUTDUPL_FRAME_INFO& fi);
+    void composite_cursor(ID3D11Texture2D* desktopTex);
 
     ID3D11Device* consumer_dev_ = nullptr;   // 设备 B
     ID3D11Device* devA_ = nullptr;           // 设备 A（采集，在输出适配器上创建）
     ID3D11DeviceContext* ctxA_ = nullptr;
     IDXGIOutputDuplication* dup_ = nullptr;
     HMONITOR monitor_ = nullptr;             // 目标显示器（空 = 任意首个输出）
+
+    // 干净桌面（无光标）+ 光标纹理
+    ID3D11Texture2D* clean_tex_ = nullptr;
+    ID3D11ShaderResourceView* clean_srv_ = nullptr;
+    ID3D11RenderTargetView* clean_rtv_ = nullptr;
+    ID3D11Texture2D* cursor_tex_ = nullptr;
+    ID3D11ShaderResourceView* cursor_srv_ = nullptr;
+    ID3D11Buffer* cursor_cb_ = nullptr;
+    ID3D11VertexShader* cursor_vs_ = nullptr;
+    ID3D11PixelShader* cursor_ps_ = nullptr;
+    ID3D11SamplerState* cursor_samp_ = nullptr;
+    ID3D11BlendState* cursor_blend_ = nullptr;
+    int cursor_type_ = 0, cursor_w_ = 0, cursor_h_ = 0, cursor_hot_x_ = 0, cursor_hot_y_ = 0;
+    bool cursor_visible_ = false, cursor_shape_dirty_ = false;
+    int cursor_pos_x_ = 0, cursor_pos_y_ = 0;
+    std::vector<uint8_t> cursor_rgba_;       // 上传到 DYNAMIC 光标纹理的 RGBA
+    UINT cursor_pitch_ = 0;
+    bool capture_cursor_ = true;
 
     SharedTextureSwapChain swap_;
     std::thread thread_;

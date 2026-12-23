@@ -29,7 +29,7 @@ cl /nologo /utf-8 /D_CRT_SECURE_NO_WARNINGS /EHsc /O2 /MT /std:c++20 ^
    src\effects\effect_audio_gate.cpp src\effects\effect_audio_compressor.cpp ^
    src\effects\effect_color_correction.cpp src\effects\effect_rounded_rect.cpp ^
    src\effects\effect_blur.cpp src\effects\effect_shape_mask.cpp src\effects\effect_drop_shadow.cpp ^
-   src\image.cpp src\project.cpp src\output.cpp src\mf_recorder.cpp src\vcam_output.cpp src\streamer.cpp ^
+   src\image.cpp src\project.cpp src\output.cpp src\mf_recorder.cpp src\vcam_output.cpp src\streamer.cpp src\camera_source.cpp src\hotkey_manager.cpp src\tray_icon.cpp src\region_selector.cpp src\mouse_highlight.cpp ^
    src\wgc_capture.cpp src\window_capture.cpp src\game_capture.cpp ^
    src\settings.cpp src\i18n.cpp src\audio.cpp src\updater.cpp ^
    src\text_source.cpp src\media_source.cpp src\browser_source.cpp ^

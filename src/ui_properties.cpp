@@ -4,6 +4,7 @@
 #include "browser_installer.h"
 #include "window_capture.h"
 #include "game_capture.h"
+#include "camera_source.h"
 #include <cctype>
 
 namespace z2z {
@@ -338,6 +339,84 @@ static void build_media_panel(Layer* l, CompositionCommandQueue& queue) {
     }
 }
 
+// 摄像头源属性面板（设备下拉 + 刷新 + 模式 + 水平镜像 + 状态提示）
+static void build_camera_panel(Layer* l, CompositionCommandQueue& queue) {
+    CameraProps p = l->camera_props;
+    bool changed = false;
+    CameraSource* cs = dynamic_cast<CameraSource*>(l->source.get());
+
+    // 设备列表（静态缓存 + 手动刷新）
+    static std::vector<CameraDevice> s_devs;
+    static bool s_devs_stale = true;
+    if (s_devs_stale) { s_devs = CameraSource::enumerate_devices(); s_devs_stale = false; }
+
+    if (ImGui::Button(tr("camera.refresh"))) s_devs_stale = true;
+    ImGui::SameLine();
+    int cur_idx = -1;
+    for (int i = 0; i < (int)s_devs.size(); ++i)
+        if (s_devs[i].symbolic_link == p.symbolic_link) { cur_idx = i; break; }
+    std::string dev_preview = (cur_idx >= 0) ? s_devs[cur_idx].friendly_name
+                              : (p.friendly_name.empty() ? "-" : p.friendly_name);
+    if (ImGui::BeginCombo(tr("camera.device"), dev_preview.c_str())) {
+        for (int i = 0; i < (int)s_devs.size(); ++i) {
+            if (ImGui::Selectable(s_devs[i].friendly_name.c_str(), i == cur_idx)) {
+                p.symbolic_link = s_devs[i].symbolic_link;
+                p.friendly_name = s_devs[i].friendly_name;
+                auto modes = CameraSource::enumerate_modes(p.symbolic_link);
+                for (auto& m : modes)
+                    if (m.height <= 1080 && m.fps >= 30) { p.width = m.width; p.height = m.height; p.fps = m.fps; break; }
+                changed = true;
+            }
+        }
+        ImGui::EndCombo();
+    }
+
+    // 模式列表（按设备缓存，切设备才重枚举）
+    static std::string s_modes_link;
+    static std::vector<CameraMode> s_modes;
+    if (s_modes_link != p.symbolic_link) { s_modes = CameraSource::enumerate_modes(p.symbolic_link); s_modes_link = p.symbolic_link; }
+    int mode_idx = -1;
+    for (int i = 0; i < (int)s_modes.size(); ++i)
+        if (s_modes[i].width == p.width && s_modes[i].height == p.height && s_modes[i].fps == p.fps) { mode_idx = i; break; }
+    char mode_buf[64];
+    snprintf(mode_buf, sizeof(mode_buf), "%dx%d @ %dfps", p.width, p.height, p.fps);
+    if (s_devs.empty()) ImGui::BeginDisabled();   // 无设备时禁用模式下拉，避免乱选无效参数
+    if (ImGui::BeginCombo(tr("camera.mode"), mode_buf)) {
+        for (int i = 0; i < (int)s_modes.size(); ++i) {
+            char b[64];
+            snprintf(b, sizeof(b), "%dx%d @ %dfps", s_modes[i].width, s_modes[i].height, s_modes[i].fps);
+            if (ImGui::Selectable(b, i == mode_idx)) {
+                p.width = s_modes[i].width; p.height = s_modes[i].height; p.fps = s_modes[i].fps;
+                changed = true;
+            }
+        }
+        ImGui::EndCombo();
+    }
+    if (s_devs.empty()) ImGui::EndDisabled();
+
+    if (ImGui::Checkbox(tr("camera.mirror"), &p.mirror_x)) changed = true;
+
+    // 状态提示 + 重连
+    if (cs) {
+        switch (cs->status()) {
+        case CameraStatus::Connecting:  ImGui::TextColored(ImVec4(1, 0.85f, 0.3f, 1), "%s", tr("camera.status_connecting")); break;
+        case CameraStatus::Running:     ImGui::TextColored(ImVec4(0.4f, 1, 0.5f, 1), "%s", tr("camera.status_running")); break;
+        case CameraStatus::InUse:       ImGui::TextColored(ImVec4(1, 0.4f, 0.3f, 1), "%s", tr("camera.status_inuse")); break;
+        case CameraStatus::Disconnected:ImGui::TextColored(ImVec4(1, 0.4f, 0.3f, 1), "%s", tr("camera.status_disconnected")); break;
+        case CameraStatus::NoDevice:    ImGui::TextDisabled("%s", tr("camera.no_device")); break;
+        default: break;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button(tr("camera.reconnect"))) cs->reopen();
+    }
+
+    if (changed) {
+        CompositionCommand c; c.type = CompositionCommand::Type::SetCameraSource; c.layer = l->id;
+        c.camera_props = p;
+        queue.push(c);
+    }
+}
+
 static void build_browser_panel(Layer* l, CompositionCommandQueue& queue) {
     BrowserProps p = l->browser_props;
     bool changed = false;
@@ -527,59 +606,120 @@ static void build_effect_stack(UIState& st, Layer* l, CompositionCommandQueue& q
         ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.18f, 0.18f, 0.20f, fha));
         ImGui::PushStyleColor(ImGuiCol_CheckMark, ImVec4(1.0f, 1.0f, 1.0f, 0.90f));
 
-        // 橙色折叠条（空标签，仅左侧折叠箭头，不塞文字）
-        if (fx.enabled) {
-            ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(0.58f, 0.30f, 0.08f, 0.90f));
-            ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImVec4(0.70f, 0.38f, 0.12f, 1.00f));
-            ImGui::PushStyleColor(ImGuiCol_HeaderActive, ImVec4(0.78f, 0.44f, 0.16f, 1.00f));
-        } else {
-            ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(0.34f, 0.24f, 0.18f, 0.80f));
-            ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImVec4(0.34f, 0.24f, 0.18f, 0.80f));
-            ImGui::PushStyleColor(ImGuiCol_HeaderActive, ImVec4(0.34f, 0.24f, 0.18f, 0.80f));
-        }
-        bool open = ImGui::TreeNodeEx("##fx", ImGuiTreeNodeFlags_DefaultOpen | ImGuiTreeNodeFlags_Framed |
-                                       ImGuiTreeNodeFlags_AllowOverlap | ImGuiTreeNodeFlags_SpanAvailWidth |
-                                       ImGuiTreeNodeFlags_FramePadding);
-        ImGui::PopStyleColor(3);   // header 三色
+        // 局部紧凑样式
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(4.0f, 3.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(4.0f, 4.0f));
 
-        // 箭头之后：启用复选框 → 白色标题
+        // 尺寸计算（严禁倒推越界）
+        const float avail_w = ImGui::GetContentRegionAvail().x;
+        const float row_w = avail_w > 1.0f ? avail_w : 1.0f;
+        const float pad_x = 6.0f, pad_y = 4.0f, gap = 4.0f;
+        const float btn_sz = ImGui::GetFrameHeight();
+        const float left_w = btn_sz + gap + btn_sz;             // [折叠] + [复选框]
+        const float right_w = btn_sz * 3.0f + gap * 2.0f;      // [↑][↓][×]
+        const bool wrap_two_rows = (row_w < pad_x * 2.0f + left_w + gap + right_w + 8.0f);
+        const float bar_h = wrap_two_rows ? (btn_sz * 2.0f + gap + pad_y * 2.0f) : (btn_sz + pad_y * 2.0f);
+
+        // 折叠状态（默认展开，按 instance_id 持久）
+        static std::unordered_map<uint64_t, bool> s_fx_open;
+        auto fit = s_fx_open.find(fx.instance_id);
+        if (fit == s_fx_open.end()) { s_fx_open[fx.instance_id] = true; fit = s_fx_open.find(fx.instance_id); }
+        bool open = fit->second;
+
+        // 橙色条：真 BeginChild 容器（硬裁剪，绝不飞出）
+        if (fx.enabled) ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.58f, 0.30f, 0.08f, 0.90f));
+        else ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.34f, 0.24f, 0.18f, 0.80f));
+        ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 4.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(pad_x, pad_y));
+        ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 0.0f);
+        const bool child_visible = ImGui::BeginChild("##fx_hdr", ImVec2(row_w, bar_h), ImGuiChildFlags_None,
+                                                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+        const float inner_max_x = row_w - pad_x;
+
+        // 第 1 行：折叠箭头 → 启用复选框
+        ImGui::SetCursorPos(ImVec2(pad_x, pad_y));
+        if (ImGui::Button(open ? "v" : ">", ImVec2(btn_sz, btn_sz))) open = !open;
         ImGui::SameLine();
         bool enabled = fx.enabled;
         if (ImGui::Checkbox("##en", &enabled)) {
             CompositionCommand c; c.type = CompositionCommand::Type::SetLayerEffectEnabled;
             c.layer = l->id; c.effect_instance = fx.instance_id; c.effect_enabled = enabled; queue.push(c);
         }
-        ImGui::SameLine();
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
-        ImGui::TextUnformatted(name);
-        ImGui::PopStyleColor();
+        const float left_end_x = ImGui::GetCursorPosX();
 
-        // [↑][↓][×] 严格右对齐（不随标题长短漂移）
-        float bw = ImGui::GetFrameHeight() * 3.0f + 24.0f + ImGui::GetStyle().ItemSpacing.x * 2.0f;
-        ImGui::SameLine(ImGui::GetContentRegionAvail().x - bw);
-        if (ImGui::SmallButton(tr("effect.up"))) {
-            CompositionCommand c; c.type = CompositionCommand::Type::MoveLayerEffect;
-            c.layer = l->id; c.effect_instance = fx.instance_id; c.effect_dir = -1; queue.push(c);
-        }
-        ImGui::SameLine();
-        if (ImGui::SmallButton(tr("effect.down"))) {
-            CompositionCommand c; c.type = CompositionCommand::Type::MoveLayerEffect;
-            c.layer = l->id; c.effect_instance = fx.instance_id; c.effect_dir = 1; queue.push(c);
-        }
-        ImGui::SameLine();
-        if (ImGui::SmallButton(tr("effect.delete"))) {
-            CompositionCommand c; c.type = CompositionCommand::Type::RemoveLayerEffect;
-            c.layer = l->id; c.effect_instance = fx.instance_id; queue.push(c);
+        auto draw_title = [&](float x0, float max_w) {
+            if (max_w <= 12.0f) return;
+            std::string t = name;
+            if (ImGui::CalcTextSize(t.c_str()).x > max_w) {
+                std::string trunc; float acc = 0.0f;
+                const float dot_w = ImGui::CalcTextSize("...").x;
+                for (size_t j = 0; j < t.size(); ) {
+                    int clen = 1;
+                    if (((unsigned char)t[j] & 0xE0) == 0xC0) clen = 2;
+                    else if (((unsigned char)t[j] & 0xF0) == 0xE0) clen = 3;
+                    else if (((unsigned char)t[j] & 0xF8) == 0xF0) clen = 4;
+                    if (j + clen > t.size()) break;
+                    const std::string ch = t.substr(j, clen);
+                    const float cw = ImGui::CalcTextSize(ch.c_str()).x;
+                    if (acc + cw + dot_w > max_w) break;
+                    trunc += ch; acc += cw; j += clen;
+                }
+                t = trunc + "...";
+            }
+            ImGui::SetCursorPos(ImVec2(x0, pad_y));
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
+            ImGui::TextUnformatted(t.c_str());
+            ImGui::PopStyleColor();
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", name);
+        };
+
+        if (!wrap_two_rows) {
+            // 单行：右侧 × ↓ ↑，标题在中间
+            const float x_del = inner_max_x - btn_sz;
+            const float x_dn = x_del - gap - btn_sz;
+            const float x_up = x_dn - gap - btn_sz;
+            draw_title(left_end_x + 6.0f, x_up - 6.0f - (left_end_x + 6.0f));
+            auto btn = [&](float x, const char* label, bool disabled) {
+                ImGui::SetCursorPos(ImVec2(x, pad_y));
+                if (disabled) ImGui::BeginDisabled();
+                const bool c = ImGui::Button(label, ImVec2(btn_sz, btn_sz));
+                if (disabled) ImGui::EndDisabled();
+                return c;
+            };
+            if (btn(x_del, tr("effect.delete"), false)) { CompositionCommand c; c.type = CompositionCommand::Type::RemoveLayerEffect; c.layer = l->id; c.effect_instance = fx.instance_id; queue.push(c); }
+            if (btn(x_dn, tr("effect.down"), (i == l->effects.size() - 1))) { CompositionCommand c; c.type = CompositionCommand::Type::MoveLayerEffect; c.layer = l->id; c.effect_instance = fx.instance_id; c.effect_dir = 1; queue.push(c); }
+            if (btn(x_up, tr("effect.up"), (i == 0))) { CompositionCommand c; c.type = CompositionCommand::Type::MoveLayerEffect; c.layer = l->id; c.effect_instance = fx.instance_id; c.effect_dir = -1; queue.push(c); }
+        } else {
+            // 双行：第 1 行折叠+复选框+标题；第 2 行 ↑ ↓ ×（靠 BeginChild 边界硬裁）
+            draw_title(left_end_x + 6.0f, inner_max_x - (left_end_x + 6.0f));
+            const float y2 = pad_y + btn_sz + gap;
+            const float rb = inner_max_x - right_w;
+            const float bx = rb > pad_x ? rb : pad_x;
+            auto btn2 = [&](float x, const char* label, bool disabled) {
+                ImGui::SetCursorPos(ImVec2(x, y2));
+                if (disabled) ImGui::BeginDisabled();
+                const bool c = ImGui::Button(label, ImVec2(btn_sz, btn_sz));
+                if (disabled) ImGui::EndDisabled();
+                return c;
+            };
+            if (btn2(bx, tr("effect.up"), (i == 0))) { CompositionCommand c; c.type = CompositionCommand::Type::MoveLayerEffect; c.layer = l->id; c.effect_instance = fx.instance_id; c.effect_dir = -1; queue.push(c); }
+            if (btn2(bx + btn_sz + gap, tr("effect.down"), (i == l->effects.size() - 1))) { CompositionCommand c; c.type = CompositionCommand::Type::MoveLayerEffect; c.layer = l->id; c.effect_instance = fx.instance_id; c.effect_dir = 1; queue.push(c); }
+            if (btn2(bx + (btn_sz + gap) * 2.0f, tr("effect.delete"), false)) { CompositionCommand c; c.type = CompositionCommand::Type::RemoveLayerEffect; c.layer = l->id; c.effect_instance = fx.instance_id; queue.push(c); }
         }
 
-        ImGui::PopStyleColor(7);   // frame/button/checkmark 七色
+        if (child_visible) ImGui::EndChild();   // BeginChild 无论 true/false 都成对
+        ImGui::PopStyleVar(3);    // ChildRounding, WindowPadding, ChildBorderSize
+        ImGui::PopStyleColor(1);  // ChildBg
+        ImGui::PopStyleVar(2);    // FramePadding, ItemSpacing
+        ImGui::PopStyleColor(7);  // frame/button/checkmark 七色
+
+        s_fx_open[fx.instance_id] = open;
 
         if (open) {
             h->draw_ui(ctx, *l, fx);
             if (ImGui::Button(tr("effect.reset"))) {
                 LayerEffect rf = fx; h->reset_params(rf); ctx.commit(rf);
             }
-            ImGui::TreePop();
         }
         ImGui::PopID();
     }
@@ -751,10 +891,13 @@ void build_properties_panel(UIState& st, Scene& scene, SceneCollection& collecti
             build_window_panel(l.get(), queue);
         } else if (l->is_game) {
             build_game_panel(l.get(), queue);
+        } else if (l->is_camera) {
+            build_camera_panel(l.get(), queue);
         } else {
             int src_idx = -1;
             for (int s = 0; s < (int)sources.size(); ++s) if (sources[s] == l->source) { src_idx = s; break; }
-            if (source_combo(tr("source"), src_idx, sources)) {
+            std::string src_label = std::string(tr("source")) + "##src";   // 稳定 ## 后缀，杜绝与 "Source" 折叠栏 ID 撞车
+            if (source_combo(src_label.c_str(), src_idx, sources)) {
                 if (src_idx >= 0 && src_idx < (int)sources.size()) {
                     CompositionCommand c; c.type = CompositionCommand::Type::SetSource; c.layer = l->id; c.source = sources[src_idx]->id;
                     queue.push(c);

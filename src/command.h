@@ -19,6 +19,7 @@ struct CompositionCommand {
         AddSolid, SetSolidColor, AddComp, SetCompTarget,
         AddText, SetText, AddMedia, SetMedia, AddBrowser, SetBrowser, SetLocked,
         SetCameraParent, AddWindowCapture, SetWindowCapture, AddGameCapture, SetGameCapture,
+        AddCamera, SetCameraSource,
         SetOpacity, AddLayerEffect, RemoveLayerEffect, MoveLayerEffect, SetLayerEffectEnabled, UpdateLayerEffect,
     };
     Type type = Type::Set2D;
@@ -73,6 +74,8 @@ struct CompositionCommand {
     WindowCaptureProps window_props;
     // AddGameCapture / SetGameCapture
     GameCaptureProps game_props;
+    // AddCamera / SetCamera
+    CameraProps camera_props;
     // SetOpacity
     float opacity = 1.0f;
     // 效果栈命令（Add/Remove/Move/SetEnabled/Update LayerEffect）

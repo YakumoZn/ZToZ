@@ -81,6 +81,8 @@ private:
     ID3D11PixelShader*  post_ps_shadow_blur_h_ = nullptr;
     ID3D11PixelShader*  post_ps_shadow_blur_v_ = nullptr;
     ID3D11PixelShader*  post_ps_shadow_comp_ = nullptr;
+    ID3D11PixelShader*  post_ps_highlight_ = nullptr;   // 鼠标点击圆环
+    ID3D11Buffer*       highlight_cb_ = nullptr;
     ID3D11Buffer*       post_cb_ = nullptr;
     ID3D11SamplerState* post_sampler_ = nullptr;
 };
