@@ -8,6 +8,8 @@
 #include "streamer.h"
 #include "replay_buffer.h"
 #include "window_capture.h"
+#include "diagnostics.h"
+#include "version.h"
 #include "i18n.h"
 #include "ffmpeg_installer.h"
 #include <commdlg.h>
@@ -41,6 +43,21 @@ bool g_resize_active = false;
 std::wstring g_last_project_path;
 bool g_cam_drag = false;
 std::vector<float> g_snap_guides_x, g_snap_guides_y;
+
+static void refresh_window_title() {
+    if (!g_hwnd) return;
+    std::wstring title = wide_from_utf8(app_window_title());
+    if (!g_last_project_path.empty()) {
+        std::wstring base = g_last_project_path;
+        const size_t slash = base.find_last_of(L"\\/");
+        if (slash != std::wstring::npos) base = base.substr(slash + 1);
+        title += L" - " + base;
+    }
+    wchar_t current[512] = {};
+    GetWindowTextW(g_hwnd, current, 512);
+    if (title == current) return;
+    SetWindowTextW(g_hwnd, title.c_str());
+}
 
 // 中文字体范围 + 箭头符号（↑ U+2191 / ↓ U+2193 在 0x2190–21FF；× U+00D7 已在 Basic Latin 内）
 static const ImWchar kFontRanges[] = {
@@ -195,6 +212,24 @@ bool source_combo(const char* label, int& idx,
     return changed;
 }
 
+SourceId ui_import_image_file(const std::wstring& path,
+                              std::vector<std::shared_ptr<Z2ZSource>>& sources,
+                              SourceRegistry& registry,
+                              std::vector<ID3D11ShaderResourceView*>& textures) {
+    int iw = 0, ih = 0;
+    ID3D11ShaderResourceView* srv = load_image_srv(g_dev, path.c_str(), &iw, &ih);
+    if (!srv) { std::printf("[ui] load image failed\n"); return 0; }
+
+    auto s = std::make_shared<StaticSource>();
+    s->texture = srv; s->width = iw; s->height = ih;
+    size_t slash = path.find_last_of(L"\\/");
+    std::wstring base = (slash == std::wstring::npos) ? path : path.substr(slash + 1);
+    s->name = to_utf8(base); s->file_path = utf8_from_wide(path);
+    registry.add(s); sources.push_back(s); textures.push_back(srv);
+    std::printf("[ui] imported image: %s (%dx%d)\n", s->name.c_str(), iw, ih);
+    return s->id;
+}
+
 SourceId import_image(std::vector<std::shared_ptr<Z2ZSource>>& sources,
                       SourceRegistry& registry,
                       std::vector<ID3D11ShaderResourceView*>& textures) {
@@ -204,23 +239,35 @@ SourceId import_image(std::vector<std::shared_ptr<Z2ZSource>>& sources,
     ofn.hwndOwner = g_hwnd;
     ofn.lpstrFile = path;
     ofn.nMaxFile = MAX_PATH;
-    ofn.lpstrFilter = L"Images\0*.png;*.jpg;*.jpeg;*.bmp\0All Files\0*.*\0";
+    ofn.lpstrFilter = L"Images\0*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.gif\0All Files\0*.*\0";
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     if (!GetOpenFileNameW(&ofn)) return 0;
+    return ui_import_image_file(path, sources, registry, textures);
+}
 
-    int iw = 0, ih = 0;
-    ID3D11ShaderResourceView* srv = load_image_srv(g_dev, path, &iw, &ih);
-    if (!srv) { std::printf("[ui] load image failed\n"); return 0; }
+void ui_switch_scene(UIState& st, SceneCollection& collection, CompositionCommandQueue& queue, int index) {
+    if (index < 0 || index >= (int)collection.scenes.size() || index == collection.active_index) return;
+    st.scene_switch_pending = true;
+    CompositionCommand c; c.type = CompositionCommand::Type::SwitchScene; c.index = index;
+    queue.push(c);
+    st.selected = 0;
+    st.camera_selected = false;
+}
 
-    auto s = std::make_shared<StaticSource>();
-    s->texture = srv; s->width = iw; s->height = ih;
-    std::wstring ws(path);
-    size_t slash = ws.find_last_of(L"\\/");
-    std::wstring base = (slash == std::wstring::npos) ? ws : ws.substr(slash + 1);
-    s->name = to_utf8(base); s->file_path = to_utf8(ws);
-    registry.add(s); sources.push_back(s); textures.push_back(srv);
-    std::printf("[ui] imported image: %s (%dx%d)\n", s->name.c_str(), iw, ih);
-    return s->id;
+bool ui_load_project_file(const std::wstring& path, UIState& st, SceneCollection& collection,
+                          SourceRegistry& registry,
+                          std::vector<std::shared_ptr<Z2ZSource>>& source_list,
+                          std::vector<ID3D11ShaderResourceView*>& textures,
+                          History& history, CompositionCommandQueue& queue) {
+    if (!load_project(path.c_str(), collection, registry, source_list, textures, g_dev)) return false;
+    g_last_project_path = path;
+    queue.clear();
+    st.selected = 0;
+    st.camera_selected = false;
+    st.scene_switch_pending = false;
+    history = History{};
+    refresh_window_title();
+    return true;
 }
 
 // ---- Scenes ----
@@ -234,10 +281,7 @@ void build_scenes_panel(UIState& st, SceneCollection& collection, CompositionCom
         bool active = (i == collection.active_index);
         ImGui::PushID((int)collection.scenes[i].id);
         if (ImGui::Selectable(collection.scenes[i].name.c_str(), active)) {
-            if (i != collection.active_index) {
-                CompositionCommand c; c.type = CompositionCommand::Type::SwitchScene; c.index = i;
-                queue.push(c); st.selected = 0; st.camera_selected = false;
-            }
+            ui_switch_scene(st, collection, queue, i);
         }
         // 右键上下文菜单
         if (ImGui::BeginPopupContextItem()) {
@@ -500,6 +544,37 @@ void build_controls_panel(Recorder& recorder, VcamOutput& vcam, Streamer& stream
     ImGui::End();
 }
 
+// ---- Scene Transitions（OBS 式独立停靠面板）----
+void build_transitions_panel(UIState& st, AppSettings& settings) {
+    ImGui::SetNextWindowSize(ImVec2(240.0f, 115.0f), ImGuiCond_FirstUseEver);
+    ImGui::Begin(win_title("panel.transitions", "PanelTransitions").c_str(), &st.show_transitions);
+
+    bool changed = false;
+    const char* types[] = { tr("settings.transition_none"), tr("settings.transition_fade") };
+    int type_idx = settings.scene_transition_type == 1 ? 1 : 0;
+    ImGui::SetNextItemWidth(-1.0f);
+    if (ImGui::Combo("##transitions_type", &type_idx, types, 2)) {
+        settings.scene_transition_type = type_idx;
+        changed = true;
+    }
+
+    ImGui::TextUnformatted(tr("panel.transitions.duration"));
+    const bool no_trans = (settings.scene_transition_type == 0);
+    if (no_trans) ImGui::BeginDisabled();
+    ImGui::SetNextItemWidth(-38.0f);
+    if (ImGui::InputInt("##transitions_ms", &settings.scene_transition_ms, 50, 50)) {
+        if (settings.scene_transition_ms < 50) settings.scene_transition_ms = 50;
+        if (settings.scene_transition_ms > 3000) settings.scene_transition_ms = 3000;
+        changed = true;
+    }
+    ImGui::SameLine();
+    ImGui::TextDisabled("ms");
+    if (no_trans) ImGui::EndDisabled();
+
+    if (changed) save_settings(settings, settings_path().c_str());
+    ImGui::End();
+}
+
 // ---- 菜单栏 ----
 static void setup_default_dock_layout(ImGuiID dockspace_id, const ImVec2& size);
 
@@ -585,6 +660,7 @@ static void build_menu_bar(UIState& st, SceneCollection& collection, Composition
             ImGui::MenuItem(tr("panel.layers"), nullptr, &st.show_layers);
             ImGui::MenuItem(tr("panel.properties"), nullptr, &st.show_properties);
             ImGui::MenuItem(tr("panel.mixer"), nullptr, &st.show_mixer);
+            ImGui::MenuItem(tr("panel.transitions"), nullptr, &st.show_transitions);
             ImGui::MenuItem(tr("panel.controls"), nullptr, &st.show_controls);
             ImGui::Separator();
             ImGui::MenuItem(tr("menu.status_bar"), nullptr, &st.show_status_bar);
@@ -595,6 +671,14 @@ static void build_menu_bar(UIState& st, SceneCollection& collection, Composition
             if (ImGui::MenuItem(tr("menu.reset_layout"))) {
                 setup_default_dock_layout(ImGui::GetID("MainDockSpace"),
                     ImVec2(ImGui::GetMainViewport()->WorkSize.x, ImGui::GetMainViewport()->WorkSize.y));
+            }
+            ImGui::EndMenu();
+        }
+        if (ImGui::BeginMenu(tr("menu.help"))) {
+            if (ImGui::MenuItem(tr("menu.diagnostics"))) {
+                st.show_diagnostics = true;
+                st.diag_notice.clear();
+                st.diag_notice_ok = false;
             }
             ImGui::EndMenu();
         }
@@ -737,6 +821,15 @@ static void handle_shortcuts(UIState& st, SceneCollection& collection, Compositi
         if (history.redo(serialize_collection(collection), snap)) {
             deserialize_collection(snap, collection, source_list, g_dev);
             st.selected = 0; st.camera_selected = false;
+        }
+    }
+    if (io.KeyCtrl) {
+        const bool prev = ImGui::IsKeyPressed(ImGuiKey_PageUp, false);
+        const bool next = ImGui::IsKeyPressed(ImGuiKey_PageDown, false);
+        if ((prev || next) && collection.scenes.size() > 1) {
+            const int n = (int)collection.scenes.size();
+            const int target = (collection.active_index + (next ? 1 : -1) + n) % n;
+            ui_switch_scene(st, collection, queue, target);
         }
     }
 }
@@ -978,10 +1071,11 @@ static void setup_default_dock_layout(ImGuiID dockspace_id, const ImVec2& size) 
     ImGuiID main_id = dockspace_id;
     ImGuiID right_id = ImGui::DockBuilderSplitNode(main_id, ImGuiDir_Right, 0.225f, nullptr, &main_id);   // 属性 22.5% | 预览 77.5%
     ImGuiID bottom_id = ImGui::DockBuilderSplitNode(main_id, ImGuiDir_Down, 0.32f, nullptr, &main_id);     // 底部 32% | 顶部 68%
-    // 底部四栏：场景 17.5% | 图层 42.4% | 混音器 19.5% | 控制 20.6%
+    // 底部四栏：场景 17.5% | 图层 41.25% | 混音器 20.6% | 控制 20.6%
+    // 混音器与控制使用等宽分配：控制 = 剩余宽度 * 0.25，混音器 = 剩余宽度 * (1/3)。
     ImGuiID scenes_id = ImGui::DockBuilderSplitNode(bottom_id, ImGuiDir_Left, 0.175f, nullptr, &bottom_id);
     ImGuiID controls_id = ImGui::DockBuilderSplitNode(bottom_id, ImGuiDir_Right, 0.25f, nullptr, &bottom_id);
-    ImGuiID mixer_id = ImGui::DockBuilderSplitNode(bottom_id, ImGuiDir_Right, 0.315f, nullptr, &bottom_id);
+    ImGuiID mixer_id = ImGui::DockBuilderSplitNode(bottom_id, ImGuiDir_Right, (1.0f / 3.0f), nullptr, &bottom_id);
     ImGuiID layers_id = bottom_id;
 
     ImGui::DockBuilderDockWindow(win_title("panel.preview", "PanelPreview").c_str(), main_id);
@@ -1052,6 +1146,149 @@ static void handle_eyedropper(UIState& st, SceneCollection& collection, Composit
     }
 }
 
+static std::string diag_server_host(const std::string& url) {
+    const size_t scheme = url.find("://");
+    const size_t start = (scheme == std::string::npos) ? 0 : scheme + 3;
+    size_t end = url.find('/', start);
+    if (end == std::string::npos) end = url.size();
+    std::string host = url.substr(start, end - start);
+    const size_t at = host.rfind('@');
+    if (at != std::string::npos) host = host.substr(at + 1);
+    return host;
+}
+
+static std::string diag_stream_state_name(StreamState s) {
+    switch (s) {
+    case StreamState::Connecting: return "connecting";
+    case StreamState::Live: return "live";
+    case StreamState::Error: return "error";
+    default: return "idle";
+    }
+}
+
+static void build_diagnostics_window(UIState& st, const SceneCollection& collection,
+                                     Recorder& recorder, VcamOutput& vcam, Streamer& streamer,
+                                     ReplayBuffer& replay, AppSettings& settings,
+                                     int canvas_w, int canvas_h, int canvas_fps) {
+    if (!st.show_diagnostics) return;
+    ImGui::SetNextWindowSize(ImVec2(720.0f, 560.0f), ImGuiCond_FirstUseEver);
+    if (!ImGui::Begin(win_title("diag.title", "DiagWindow").c_str(), &st.show_diagnostics,
+                      ImGuiWindowFlags_NoDocking)) {
+        ImGui::End();
+        return;
+    }
+
+    static std::string s_gpu;
+    if (s_gpu.empty()) s_gpu = diag_gpu_name(g_dev);
+
+    DiagInfo info;
+    info.gpu = s_gpu;
+    info.canvas_w = canvas_w;
+    info.canvas_h = canvas_h;
+    info.canvas_fps = canvas_fps;
+    info.scene_count = (int)collection.scenes.size();
+    const Scene* scene = collection.active();
+    info.active_scene = scene ? scene->name : "-";
+    info.layer_count = scene ? (int)scene->layers().size() : 0;
+
+    std::string rec = recorder.recording() ? (recorder.paused() ? "recording (paused)" : "recording") : "idle";
+    rec += "; backend=";
+    rec += settings.recording_backend == 0 ? "Media Foundation" : "FFmpeg";
+    rec += "; encoder=";
+    if (settings.recording_backend == 0) {
+        rec += "MF H.264 (hardware-first, software fallback)";
+    } else {
+        const std::string enc = settings.encoder.empty() ? "libx264" : settings.encoder;
+        const bool hw = enc.find("nvenc") != std::string::npos ||
+                        enc.find("amf") != std::string::npos ||
+                        enc.find("qsv") != std::string::npos;
+        rec += enc;
+        rec += hw ? " (hardware)" : " (software)";
+    }
+    if (settings.enable_audio_recording) {
+        rec += "; audio=on";
+        if (settings.record_multitrack_audio) {
+            if (settings.recording_backend == 0)
+                rec += "; multitrack=on (regular MP4, not fMP4)";
+            else
+                rec += "; multitrack=on (FFmpeg backend uses single audio)";
+        } else {
+            rec += "; multitrack=off";
+        }
+    } else {
+        rec += "; audio=off; multitrack=off";
+    }
+    info.recording = rec;
+
+    info.replay = replay.running() ? "running" : (settings.replay_buffer_enabled ? "armed" : "disabled");
+    if (settings.replay_buffer_enabled)
+        info.replay += " (" + std::to_string(settings.replay_buffer_seconds) + "s)";
+
+    info.streaming = diag_stream_state_name(streamer.state());
+    const std::string host = diag_server_host(settings.rtmp_url);
+    info.streaming += "; server=";
+    info.streaming += host.empty() ? "not configured" : host;
+
+    info.vcam = vcam.running() ? "running" : "stopped";
+
+    const std::string summary = diag_build_summary(info, settings.rtmp_key);
+    const std::string report = diag_build_report(info, settings.rtmp_key);
+
+    ImGui::BeginChild("##diag_summary", ImVec2(0.0f, 210.0f), true);
+    ImGui::TextUnformatted(summary.c_str());
+    ImGui::EndChild();
+
+    ImGui::Separator();
+    ImGui::TextUnformatted(tr("diag.recent_logs"));
+    const float footer_h = ImGui::GetFrameHeightWithSpacing() + 8.0f;
+    ImGui::BeginChild("##diag_logs", ImVec2(0.0f, -footer_h), true);
+    const std::vector<std::string> logs = diag_logs_snapshot();
+    if (logs.empty()) {
+        ImGui::TextDisabled("-");
+    } else {
+        for (const auto& line : logs) {
+            const std::string safe = diag_sanitize(line, settings.rtmp_key);
+            ImGui::TextUnformatted(safe.c_str());
+        }
+    }
+    ImGui::EndChild();
+
+    if (ImGui::Button(tr("diag.copy"))) ImGui::SetClipboardText(report.c_str());
+    ImGui::SameLine();
+    if (ImGui::Button(tr("diag.export"))) {
+        SYSTEMTIME lt{};
+        GetLocalTime(&lt);
+        wchar_t fn[64] = {};
+        swprintf(fn, 64, L"z2z_diag_%04d%02d%02d_%02d%02d%02d.txt",
+                 (int)lt.wYear, (int)lt.wMonth, (int)lt.wDay,
+                 (int)lt.wHour, (int)lt.wMinute, (int)lt.wSecond);
+        const std::wstring full = exe_dir() + L"\\" + fn;
+        std::ofstream ofs(full, std::ios::binary);
+        bool ok = false;
+        if (ofs) {
+            ofs.write(report.data(), (std::streamsize)report.size());
+            ok = ofs.good();
+        }
+        if (ok) {
+            const std::string fn_utf8 = to_utf8(fn);
+            char msg[512] = {};
+            snprintf(msg, sizeof(msg), tr("diag.exported"), fn_utf8.c_str());
+            st.diag_notice = msg;
+            st.diag_notice_ok = true;
+            diag_log("diag", "report exported: %s", fn_utf8.c_str());
+        } else {
+            st.diag_notice = tr("diag.export_failed");
+            st.diag_notice_ok = false;
+        }
+    }
+    if (!st.diag_notice.empty()) {
+        ImGui::SameLine();
+        const ImVec4 col = st.diag_notice_ok ? ImVec4(0.4f, 1.0f, 0.5f, 1.0f) : ImVec4(1.0f, 0.35f, 0.35f, 1.0f);
+        ImGui::TextColored(col, "%s", st.diag_notice.c_str());
+    }
+    ImGui::End();
+}
+
 void ui_build(UIState& st, SceneCollection& collection, CompositionCommandQueue& queue,
               std::vector<std::shared_ptr<Z2ZSource>>& source_list,
               SourceRegistry& registry,
@@ -1074,6 +1311,7 @@ void ui_build(UIState& st, SceneCollection& collection, CompositionCommandQueue&
         i18n_load(st.pending_language);
         st.pending_language.clear();
     }
+    refresh_window_title();
 
     build_menu_bar(st, collection, queue, registry, source_list, textures, settings);
     handle_shortcuts(st, collection, queue, source_list, history);
@@ -1098,10 +1336,12 @@ void ui_build(UIState& st, SceneCollection& collection, CompositionCommandQueue&
 
     // ---- 6 个可停靠面板 ----
     if (st.show_preview) build_preview_panel(st, *scene, queue, scene_srv, canvas_w, canvas_h, settings);
+    else g_cam_drag = false;
     if (st.show_scenes) build_scenes_panel(st, collection, queue, registry, source_list, textures);
     if (st.show_layers) build_layers_panel(st, *scene, collection, queue, source_list, registry, textures);
     if (st.show_properties) build_properties_panel(st, *scene, collection, queue, source_list, mixer, canvas_w, canvas_h);
     if (st.show_mixer) build_mixer_panel(st, *scene, queue, mixer);
+    if (st.show_transitions) build_transitions_panel(st, settings);
     if (st.show_controls) build_controls_panel(recorder, vcam, streamer, replay, settings, st, scene_tex, scene, canvas_w, canvas_h);
 
     // ---- 底部状态栏（ViewportSideBar：固定于主视口底边）----
@@ -1145,6 +1385,8 @@ void ui_build(UIState& st, SceneCollection& collection, CompositionCommandQueue&
     build_ffmpeg_missing_modal(st, settings);
     build_vcam_reg_modal(st, vcam);
     handle_eyedropper(st, collection, queue);
+    build_diagnostics_window(st, collection, recorder, vcam, streamer, replay, settings,
+                             canvas_w, canvas_h, canvas_fps);
 
     // 显式手势状态：任一 ImGui 控件激活、视口左键拖拽、或右键拖摄像机
     st.ui_gesture_active = ImGui::IsAnyItemActive() || g_drag_layer != 0 || g_cam_drag || g_resize_active;

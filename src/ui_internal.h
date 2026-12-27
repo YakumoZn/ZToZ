@@ -65,6 +65,7 @@ void build_properties_panel(UIState& st, Scene& scene, SceneCollection& collecti
                             const std::vector<std::shared_ptr<Z2ZSource>>& sources,
                             AudioMixer& mixer, int canvas_w, int canvas_h);
 void build_mixer_panel(UIState& st, Scene& scene, CompositionCommandQueue& queue, AudioMixer& mixer);
+void build_transitions_panel(UIState& st, AppSettings& settings);
 void build_controls_panel(Recorder& recorder, VcamOutput& vcam, Streamer& streamer,
                           AppSettings& settings, UIState& st,
                           ID3D11Texture2D* scene_tex, const Scene* scene, int canvas_w, int canvas_h);

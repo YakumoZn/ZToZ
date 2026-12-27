@@ -64,6 +64,7 @@ private:
     int latest_w_ = 0, latest_h_ = 0;
     std::atomic<bool> dirty_{false};
 
+    int device_index_ = 0;   // 设备枚举索引：原 symbolic_link 失效时按索引回退重连
     CameraProps props_;
 };
 

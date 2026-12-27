@@ -1,9 +1,67 @@
 #include "ui_internal.h"
 #include "imgui.h"
+#include <chrono>
 
 namespace z2z {
 
 using namespace DirectX;
+
+namespace {
+
+struct CamPresetDef { float yaw_deg; float pitch_deg; float dist; };
+const CamPresetDef kCamPresets[5] = {
+    {  0.0f,   0.0f, 5.0f },
+    {-35.0f,  20.0f, 5.5f },
+    { 35.0f,  20.0f, 5.5f },
+    {  0.0f,  85.0f, 5.5f },
+    {  0.0f, -18.0f, 5.5f },
+};
+
+struct CamPresetAnim {
+    bool active = false;
+    SceneId scene = 0;
+    std::chrono::steady_clock::time_point start{};
+    float yaw0 = 0, yaw1 = 0;
+    float pitch0 = 0, pitch1 = 0;
+    float dist0 = 5, dist1 = 5;
+    float fov0 = 60, fov1 = 60;
+    XMFLOAT3 target0{0, 0, 0}, target1{0, 0, 0};
+};
+
+CamPresetAnim s_cam_anim;
+int s_cam_preset_idx = -1;
+SceneId s_cam_scene = 0;
+
+void start_cam_preset(const Scene& scene, int idx) {
+    if (idx < 0 || idx >= 5) return;
+    const XMFLOAT3 pos = scene.camera.position;
+    const XMFLOAT3 tgt = scene.camera.target;
+    XMVECTOR o = XMLoadFloat3(&pos) - XMLoadFloat3(&tgt);
+    float dist = XMVectorGetX(XMVector3Length(o));
+    if (dist < 0.01f) { dist = 5.0f; o = XMVectorSet(0.0f, 0.0f, -5.0f, 0.0f); }
+    const float yaw0 = atan2f(XMVectorGetX(o), -XMVectorGetZ(o));
+    float py = XMVectorGetY(o) / dist;
+    if (py < -1.0f) py = -1.0f;
+    if (py > 1.0f) py = 1.0f;
+    const float pitch0 = asinf(py);
+    const float yaw1 = XMConvertToRadians(kCamPresets[idx].yaw_deg);
+
+    s_cam_anim.active = true;
+    s_cam_anim.scene = scene.id;
+    s_cam_anim.start = std::chrono::steady_clock::now();
+    s_cam_anim.yaw0 = yaw0;
+    s_cam_anim.yaw1 = yaw0 + atan2f(sinf(yaw1 - yaw0), cosf(yaw1 - yaw0));
+    s_cam_anim.pitch0 = pitch0;
+    s_cam_anim.pitch1 = XMConvertToRadians(kCamPresets[idx].pitch_deg);
+    s_cam_anim.dist0 = dist;
+    s_cam_anim.dist1 = kCamPresets[idx].dist;
+    s_cam_anim.fov0 = scene.camera.fov_deg;
+    s_cam_anim.fov1 = 60.0f;
+    s_cam_anim.target0 = tgt;
+    s_cam_anim.target1 = XMFLOAT3{0.0f, 0.0f, 0.0f};
+}
+
+} // namespace
 
 static float layer_view_z(const Layer& l, const Scene* scene, const XMMATRIX& view, const ScreenToWorldZ0& z0) {
     XMVECTOR c = l.geometry_center_with_parent(scene, z0);
@@ -287,6 +345,11 @@ void build_preview_panel(UIState& st, Scene& scene, CompositionCommandQueue& que
                          ID3D11ShaderResourceView* scene_srv, int canvas_w, int canvas_h,
                          const AppSettings& settings) {
     ImGui::Begin(win_title("panel.preview", "PanelPreview").c_str(), &st.show_preview);
+    if (s_cam_scene != scene.id) {
+        s_cam_scene = scene.id;
+        s_cam_anim.active = false;
+        s_cam_preset_idx = -1;
+    }
     ImVec2 avail = ImGui::GetContentRegionAvail();
     if (avail.x > 1.0f && avail.y > 1.0f) {
         const float aspect = (float)canvas_w / (float)canvas_h;
@@ -299,6 +362,32 @@ void build_preview_panel(UIState& st, Scene& scene, CompositionCommandQueue& que
         ImVec2 img_min = ImGui::GetItemRectMin();
         ImVec2 img_size = ImGui::GetItemRectSize();
         bool hovering = ImGui::IsItemHovered();
+
+        // 3D 相机运镜预设浮条：仅在选中主摄像机/轨道模式时出现
+        bool preset_ui = false;
+        if (st.camera_selected) {
+            const char* names[5] = {
+                tr("cam.preset_front"), tr("cam.preset_left34"), tr("cam.preset_right34"),
+                tr("cam.preset_top"), tr("cam.preset_low")
+            };
+            const char* preview = (s_cam_preset_idx >= 0 && s_cam_preset_idx < 5)
+                                ? names[s_cam_preset_idx] : tr("cam.preset_custom");
+            ImGui::SetCursorScreenPos(ImVec2(img_min.x + img_size.x - 8.0f - 122.0f, img_min.y + 8.0f));
+            ImGui::SetNextItemWidth(122.0f);
+            ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.08f, 0.08f, 0.10f, 0.85f));
+            const bool combo_open = ImGui::BeginCombo("##cam_preset", preview);
+            if (combo_open) {
+                for (int pi = 0; pi < 5; ++pi) {
+                    if (ImGui::Selectable(names[pi], s_cam_preset_idx == pi)) {
+                        s_cam_preset_idx = pi;
+                        start_cam_preset(scene, pi);
+                    }
+                }
+                ImGui::EndCombo();
+            }
+            ImGui::PopStyleColor();
+            preset_ui = combo_open || ImGui::IsItemHovered() || ImGui::IsItemActive();
+        }
         const ScreenToWorldZ0 z0 = reference_z0((float)canvas_w, (float)canvas_h);
 
         // 主摄像机世界位姿（父级合成后）：点选/描框与渲染共用同一世界摄像机
@@ -319,7 +408,7 @@ void build_preview_panel(UIState& st, Scene& scene, CompositionCommandQueue& que
         }
 
         // 左键点选：缩放手柄优先级最高，其次 WYSIWYG 命中
-        if (hovering && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        if (hovering && !preset_ui && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
             ImVec2 m = ImGui::GetMousePos();
             int hh = cur_handle_count > 0 ? hit_resize_handle(m, img_min, img_size, canvas_w, canvas_h, cur_handles, 7.5f) : -1;
             if (hh >= 0) {
@@ -338,7 +427,7 @@ void build_preview_panel(UIState& st, Scene& scene, CompositionCommandQueue& que
         }
 
         // 左键拖拽移动图层
-        if (hovering && ImGui::IsMouseDragging(ImGuiMouseButton_Left) && g_drag_layer != 0) {
+        if (hovering && !preset_ui && ImGui::IsMouseDragging(ImGuiMouseButton_Left) && g_drag_layer != 0) {
             ImVec2 d = ImGui::GetMouseDragDelta(ImGuiMouseButton_Left);
             ImGui::ResetMouseDragDelta(ImGuiMouseButton_Left);
             auto l = scene.layer(g_drag_layer);
@@ -385,7 +474,7 @@ void build_preview_panel(UIState& st, Scene& scene, CompositionCommandQueue& que
         }
 
         // ---- 2D 8 点缩放手柄拖拽（优先级高于移动；g_drag_layer 保持 0）----
-        if (g_rz.active && hovering && ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
+        if (g_rz.active && hovering && !preset_ui && ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
             auto l = scene.layer(g_rz.layer);
             if (l) {
                 ImVec2 m = ImGui::GetMousePos();
@@ -485,8 +574,43 @@ void build_preview_panel(UIState& st, Scene& scene, CompositionCommandQueue& que
         bool changed = false;
         XMFLOAT3 pos = scene.camera.position;
         XMFLOAT3 tgt = scene.camera.target;
+        float fov = scene.camera.fov_deg;
         ImVec2 rd = ImGui::GetMouseDragDelta(ImGuiMouseButton_Right);
-        if (hovering && st.camera_selected && (rd.x != 0.0f || rd.y != 0.0f)) {
+        const float wheel = ImGui::GetIO().MouseWheel;
+        const bool manual_camera = hovering && st.camera_selected && !preset_ui &&
+            ((rd.x != 0.0f || rd.y != 0.0f) || wheel != 0.0f);
+        if (manual_camera) {
+            s_cam_anim.active = false;
+            s_cam_preset_idx = -1;
+        }
+        bool animating = false;
+        if (s_cam_anim.active && s_cam_anim.scene == scene.id) {
+            const double elapsed = std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - s_cam_anim.start).count();
+            float t = (float)(elapsed / 0.45);
+            if (t < 0.0f) t = 0.0f;
+            if (t >= 1.0f) { t = 1.0f; s_cam_anim.active = false; }
+            const float e = 1.0f - (1.0f - t) * (1.0f - t) * (1.0f - t);
+            const XMFLOAT3 target = {
+                s_cam_anim.target0.x + (s_cam_anim.target1.x - s_cam_anim.target0.x) * e,
+                s_cam_anim.target0.y + (s_cam_anim.target1.y - s_cam_anim.target0.y) * e,
+                s_cam_anim.target0.z + (s_cam_anim.target1.z - s_cam_anim.target0.z) * e
+            };
+            const float yaw = s_cam_anim.yaw0 + (s_cam_anim.yaw1 - s_cam_anim.yaw0) * e;
+            const float pitch = s_cam_anim.pitch0 + (s_cam_anim.pitch1 - s_cam_anim.pitch0) * e;
+            const float dist = s_cam_anim.dist0 + (s_cam_anim.dist1 - s_cam_anim.dist0) * e;
+            const float cp = cosf(pitch);
+            pos = XMFLOAT3{ target.x + sinf(yaw) * cp * dist,
+                            target.y + sinf(pitch) * dist,
+                            target.z - cosf(yaw) * cp * dist };
+            tgt = target;
+            fov = s_cam_anim.fov0 + (s_cam_anim.fov1 - s_cam_anim.fov0) * e;
+            changed = true;
+            animating = true;
+        } else if (s_cam_anim.active) {
+            s_cam_anim.active = false;
+        }
+        if (hovering && st.camera_selected && !preset_ui && (rd.x != 0.0f || rd.y != 0.0f)) {
             ImGui::ResetMouseDragDelta(ImGuiMouseButton_Right);
             XMVECTOR o = XMLoadFloat3(&pos) - XMLoadFloat3(&tgt);
             float dist = XMVectorGetX(XMVector3Length(o));
@@ -496,8 +620,7 @@ void build_preview_panel(UIState& st, Scene& scene, CompositionCommandQueue& que
             XMStoreFloat3(&pos, XMLoadFloat3(&tgt) + no);
             changed = true;
         }
-        float wheel = ImGui::GetIO().MouseWheel;
-        if (hovering && st.camera_selected && wheel != 0.0f) {
+        if (hovering && st.camera_selected && !preset_ui && wheel != 0.0f) {
             XMVECTOR o = XMLoadFloat3(&pos) - XMLoadFloat3(&tgt);
             float dist = XMVectorGetX(XMVector3Length(o));
             float nd = dist * (1.0f - wheel * 0.1f);
@@ -509,10 +632,10 @@ void build_preview_panel(UIState& st, Scene& scene, CompositionCommandQueue& que
         if (changed) {
             CompositionCommand c;
             c.type = CompositionCommand::Type::SetCamera;
-            c.cam_pos = pos; c.cam_tgt = tgt; c.fov = scene.camera.fov_deg;
+            c.cam_pos = pos; c.cam_tgt = tgt; c.fov = fov;
             queue.push(c);
         }
-        g_cam_drag = hovering && st.camera_selected && ImGui::IsMouseDragging(ImGuiMouseButton_Right);
+        g_cam_drag = animating || (hovering && st.camera_selected && !preset_ui && ImGui::IsMouseDragging(ImGuiMouseButton_Right));
 
         // 摄像机操控激活提示（淡色叠加）
         if (st.camera_selected) {

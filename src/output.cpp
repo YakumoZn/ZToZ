@@ -134,11 +134,35 @@ void FfmpegPipeOutput::stop() {
     if (audio_thread_.joinable())
         CancelSynchronousIo((HANDLE)audio_thread_.native_handle());
 
+    bool video_done = !video_thread_.joinable();
+    bool audio_done = !audio_thread_.joinable();
+    const auto wait_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+    while (!(video_done && audio_done) && std::chrono::steady_clock::now() < wait_deadline) {
+        if (!video_done) {
+            video_done = WaitForSingleObject((HANDLE)video_thread_.native_handle(), 50) == WAIT_OBJECT_0;
+        } else if (!audio_done) {
+            audio_done = WaitForSingleObject((HANDLE)audio_thread_.native_handle(), 50) == WAIT_OBJECT_0;
+        }
+        if (!audio_done) {
+            audio_done = WaitForSingleObject((HANDLE)audio_thread_.native_handle(), 0) == WAIT_OBJECT_0;
+            if (!audio_done) CancelSynchronousIo((HANDLE)audio_thread_.native_handle());
+        }
+    }
+    if (!video_done && video_thread_.joinable())
+        video_done = WaitForSingleObject((HANDLE)video_thread_.native_handle(), 0) == WAIT_OBJECT_0;
+    if (!audio_done && audio_thread_.joinable())
+        audio_done = WaitForSingleObject((HANDLE)audio_thread_.native_handle(), 0) == WAIT_OBJECT_0;
+    const bool writers_done = video_done && audio_done;
+    if (!writers_done) {
+        if (!video_done && video_thread_.joinable()) CancelSynchronousIo((HANDLE)video_thread_.native_handle());
+        if (!audio_done && audio_thread_.joinable()) CancelSynchronousIo((HANDLE)audio_thread_.native_handle());
+        if (proc_) TerminateProcess(proc_, 1);
+    }
     if (video_thread_.joinable()) video_thread_.join();
     if (audio_thread_.joinable()) audio_thread_.join();
 
     if (proc_) {
-        if (WaitForSingleObject(proc_, 5000) == WAIT_TIMEOUT) {
+        if (writers_done && WaitForSingleObject(proc_, 5000) == WAIT_TIMEOUT) {
             std::printf("[output] ffmpeg not exiting, terminating\n");
             TerminateProcess(proc_, 1);
         }
@@ -212,6 +236,7 @@ void FfmpegPipeOutput::audio_writer_loop() {
         CloseHandle(h);
         audio_pipe_ = INVALID_HANDLE_VALUE;
     }
+    audio_enabled_ = false;
 }
 
 void FfmpegPipeOutput::writer_loop() {

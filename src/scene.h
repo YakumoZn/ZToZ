@@ -17,6 +17,7 @@
 #include <string>
 #include <cmath>
 #include "effects/effect_interface.h"
+#include "texture.h"
 
 namespace z2z {
 
@@ -46,6 +47,7 @@ struct Z2ZSource {
 // 静态源（程序化纹理 / 导入图片）
 struct StaticSource final : Z2ZSource {
     ID3D11ShaderResourceView* texture = nullptr;
+    ~StaticSource() override { release_animated_texture(texture); }
     HRESULT begin_read(ID3D11ShaderResourceView*& srv) override {
         if (!texture) return E_FAIL;
         srv = texture;

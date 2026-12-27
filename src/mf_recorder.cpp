@@ -187,31 +187,37 @@ bool MfRecorder::build_sink_writer(const wchar_t* path, bool hw, bool* hw_used) 
     }
 
     // 1) 分片 MP4（防崩丢档）：流下标固定 0/1
-    IMFByteStream* bs = nullptr;
-    hr = MFCreateFile(MF_ACCESSMODE_READWRITE, MF_OPENMODE_DELETE_IF_EXIST, MF_FILEFLAGS_NONE, path, &bs);
-    if (SUCCEEDED(hr) && bs) {
+    if (!ok) {
+        bool fmp4_ok = false;
+        IMFByteStream* bs = nullptr;
         IMFMediaSink* sink = nullptr;
-        hr = MFCreateFMPEG4MediaSink(bs, video_out, audio_out, &sink);
-        if (SUCCEEDED(hr) && sink) {
-            IMFSinkWriter* writer = nullptr;
-            hr = MFCreateSinkWriterFromMediaSink(sink, attrs, &writer);
-            if (SUCCEEDED(hr) && writer) {
-                IMFMediaType* vin = make_video_in(width_, height_, (UINT)fps_);
-                IMFMediaType* ain = audio_on_ ? make_audio_in() : nullptr;
-                hr = writer->SetInputMediaType(0, vin, nullptr);
-                if (SUCCEEDED(hr) && ain) hr = writer->SetInputMediaType(1, ain, nullptr);
-                if (SUCCEEDED(hr)) hr = writer->BeginWriting();
-                if (SUCCEEDED(hr)) {
-                    byte_stream_ = bs; media_sink_ = sink; writer_ = writer;
-                    sink_is_fmp4_ = true; video_stream_ = 0; audio_stream_ = 1;
-                    ok = true;
-                } else { writer->Release(); }
-                vin->Release();
-                if (ain) ain->Release();
+        hr = MFCreateFile(MF_ACCESSMODE_READWRITE, MF_OPENMODE_DELETE_IF_EXIST, MF_FILEFLAGS_NONE, path, &bs);
+        if (SUCCEEDED(hr) && bs) {
+            hr = MFCreateFMPEG4MediaSink(bs, video_out, audio_out, &sink);
+            if (SUCCEEDED(hr) && sink) {
+                IMFSinkWriter* writer = nullptr;
+                hr = MFCreateSinkWriterFromMediaSink(sink, attrs, &writer);
+                if (SUCCEEDED(hr) && writer) {
+                    IMFMediaType* vin = make_video_in(width_, height_, (UINT)fps_);
+                    IMFMediaType* ain = audio_on_ ? make_audio_in() : nullptr;
+                    hr = writer->SetInputMediaType(0, vin, nullptr);
+                    if (SUCCEEDED(hr) && ain) hr = writer->SetInputMediaType(1, ain, nullptr);
+                    if (SUCCEEDED(hr)) hr = writer->BeginWriting();
+                    if (SUCCEEDED(hr)) {
+                        byte_stream_ = bs; media_sink_ = sink; writer_ = writer;
+                        sink_is_fmp4_ = true; video_stream_ = 0; audio_stream_ = 1;
+                        fmp4_ok = true;
+                    } else { writer->Release(); }
+                    vin->Release();
+                    if (ain) ain->Release();
+                }
             }
-            if (!ok) sink->Release();
         }
-        if (!ok) bs->Release();
+        if (!fmp4_ok) {
+            if (sink) sink->Release();
+            if (bs) bs->Release();
+        }
+        if (fmp4_ok) ok = true;
     }
 
     // 2) 回退常规 SinkWriterFromURL
@@ -297,6 +303,9 @@ bool MfRecorder::start(const wchar_t* path, const AppSettings& eff) {
     first_frame_ = true;
     frames_written_ = 0;
     audio_samples_written_ = 0;
+    staging_pts_[0] = 0;
+    staging_pts_[1] = 0;
+    last_video_pts_ = -1;
     last_error_.clear();
 
     // 哨兵：fMP4 录制写入当前路径，崩溃后启动自检修复未封口文件
@@ -371,6 +380,7 @@ void MfRecorder::capture_frame(ID3D11DeviceContext* ctx, ID3D11Texture2D* scene_
 
     int prev = 1 - cur_;
     ctx->CopyResource(staging_[cur_], scene_tex);
+    staging_pts_[cur_] = elapsed_100ns();
     if (!first_frame_) {
         D3D11_MAPPED_SUBRESOURCE mapped{};
         if (SUCCEEDED(ctx->Map(staging_[prev], 0, D3D11_MAP_READ, 0, &mapped))) {
@@ -382,8 +392,10 @@ void MfRecorder::capture_frame(ID3D11DeviceContext* ctx, ID3D11Texture2D* scene_
                             (const uint8_t*)mapped.pData + (size_t)row * mapped.RowPitch,
                             (size_t)width_ * 4);
             ctx->Unmap(staging_[prev], 0);
-            f.pts_100ns = elapsed_100ns();
-            try_push_video(std::move(f));   // 队列满则丢帧
+            LONGLONG pts = staging_pts_[prev];
+            if (pts <= last_video_pts_) pts = last_video_pts_ + 1;
+            f.pts_100ns = pts;
+            if (try_push_video(std::move(f))) last_video_pts_ = pts;   // 队列满则丢帧
         }
     }
     first_frame_ = false;
@@ -413,7 +425,13 @@ void MfRecorder::push_audio(const float* mix, const float* desktop, const float*
     };
     cvt(mix, a.samples16);
     if (multitrack_) { cvt(desktop, a.desktop16); cvt(mic, a.mic16); }
-    try_push_audio(std::move(a));
+    if (!try_push_audio(std::move(a))) {
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true)) {
+            std::printf("[mf] audio queue full, dropping chunk\n");
+            fflush(stdout);
+        }
+    }
 }
 
 void MfRecorder::writer_loop() {

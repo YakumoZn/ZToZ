@@ -3,12 +3,22 @@
 #include <mutex>
 #include <map>
 #include <vector>
+#include <dxgi1_6.h>
 #include <d3dcompiler.h>
 #pragma comment(lib, "d3dcompiler.lib")
 
 namespace z2z {
 
 static constexpr DWORD kAcquireTimeoutMs = 16;   // 采集轮询超时（静态画面复用上一帧）
+static constexpr DWORD kRebuildBackoffMs = 500;  // AcquireNextFrame 失败后的重建冷却（>=500ms）
+static constexpr DWORD kDuplicateRetryMs = 1000; // 无可用输出时等待重试
+
+void DxgiDesktopCapture::log_error_once(HRESULT hr, const char* msg) {
+    if (last_logged_error_ == hr) return;
+    last_logged_error_ = hr;
+    std::printf("[capture] %s (hr=0x%08X)\n", msg, (unsigned)hr);
+    fflush(stdout);
+}
 
 // ---- 同进程共享 DXGI 采集池 ----
 static HMONITOR normalize_monitor(HMONITOR monitor) {
@@ -63,18 +73,28 @@ void DxgiDesktopCapture::shutdown() {
     release_cursor_rs();
     release_shared_textures();
     release_capture_device();
+    hdr_ = false;
     consumer_dev_ = nullptr;
 }
 
 void DxgiDesktopCapture::capture_loop() {
     int consecutive_fail = 0;
+    HRESULT last_acquire_logged = S_OK;
     while (running_) {
+        if (device_reset_pending_) {
+            if (swap_.any_reading()) { Sleep(50); continue; }
+            release_cursor_rs();
+            release_shared_textures();
+            release_capture_device();
+            device_reset_pending_ = false;
+        }
         if (!dup_) {
             if (!create_duplication()) {
                 active_ = false;
-                Sleep(1000);   // 桌面不可用（远程会话/独占等），1s 后重试
+                Sleep(kDuplicateRetryMs);   // 桌面不可用（远程会话/独占等），1s 后重试
                 continue;
             }
+            last_acquire_logged = S_OK;
         }
 
         DXGI_OUTDUPL_FRAME_INFO fi{};
@@ -82,41 +102,60 @@ void DxgiDesktopCapture::capture_loop() {
         HRESULT hr = dup_->AcquireNextFrame(kAcquireTimeoutMs, &fi, &res);
 
         if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
-            // 画面静止：复用上一帧（已发布槽仍有效），不重拷贝
-            active_ = true;
+            // 画面静止：复用上一帧（仅当共享槽仍有效时）
+            active_ = swap_.slots[0].texA != nullptr;
             consecutive_fail = 0;
+            last_acquire_logged = S_OK;
             continue;
         }
         if (hr == DXGI_ERROR_ACCESS_LOST) {
-            std::printf("[capture] ACCESS_LOST, rebuilding duplication\n");
+            if (last_acquire_logged != hr)
+                std::printf("[capture] ACCESS_LOST, rebuilding duplication\n");
+            last_acquire_logged = hr;
             last_error_ = hr;
+            if (res) { res->Release(); res = nullptr; }
             release_duplication();
             active_ = false;
-            Sleep(200);
+            Sleep(kRebuildBackoffMs);
+            continue;
+        }
+        if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+            if (last_acquire_logged != hr)
+                std::printf("[capture] capture device removed/reset hr=0x%08X, rebuilding\n", (unsigned)hr);
+            last_acquire_logged = hr;
+            last_error_ = hr;
+            if (res) { res->Release(); res = nullptr; }
+            release_duplication();
+            active_ = false;
+            device_reset_pending_ = true;   // 等读端退出后再释放设备侧共享纹理
+            Sleep(kDuplicateRetryMs);
             continue;
         }
         if (hr == DXGI_ERROR_ACCESS_DENIED || hr == DXGI_ERROR_UNSUPPORTED || hr == E_ACCESSDENIED) {
             last_error_ = hr;
+            if (res) { res->Release(); res = nullptr; }
             release_duplication();
             active_ = false;
-            Sleep(200);
+            Sleep(kRebuildBackoffMs);
             continue;
         }
         if (FAILED(hr)) {
-            std::printf("[capture] AcquireNextFrame failed hr=0x%08X\n", (unsigned)hr);
+            if (last_acquire_logged != hr)
+                std::printf("[capture] AcquireNextFrame failed hr=0x%08X\n", (unsigned)hr);
+            last_acquire_logged = hr;
             last_error_ = hr;
-            if (res) res->Release();
+            if (res) { res->Release(); res = nullptr; }
             if (++consecutive_fail > 5) {   // 连续失败超 5 次：主动重建 duplication，绝不卡在旧帧
-                std::printf("[capture] >5 consecutive failures, rebuilding duplication\n");
                 release_duplication();
                 consecutive_fail = 0;
-                Sleep(200);
+                Sleep(kRebuildBackoffMs);
             } else {
                 Sleep(100);
             }
             continue;
         }
         consecutive_fail = 0;
+        last_acquire_logged = S_OK;
 
         const bool has_new_desktop = (fi.LastPresentTime.QuadPart != 0);
         const bool cursor_updated = (fi.LastMouseUpdateTime.QuadPart != 0) || (fi.PointerShapeBufferSize > 0);
@@ -151,10 +190,11 @@ void DxgiDesktopCapture::capture_loop() {
 
 bool DxgiDesktopCapture::create_duplication() {
     // 枚举适配器，找到「有显示器输出」的那个（双显卡下默认适配器可能无输出）
+    hdr_ = false;
     IDXGIFactory1* factory = nullptr;
     HRESULT hr = CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**)&factory);
     if (FAILED(hr)) {
-        std::printf("[capture] CreateDXGIFactory1 failed hr=0x%08X\n", (unsigned)hr);
+        log_error_once(hr, "CreateDXGIFactory1 failed");
         return false;
     }
 
@@ -184,8 +224,19 @@ bool DxgiDesktopCapture::create_duplication() {
     factory->Release();
 
     if (!adapter || !output) {
-        std::printf("[capture] no adapter with a display output found\n");
+        log_error_once(DXGI_ERROR_NOT_FOUND, "no adapter with a display output found");
         return false;
+    }
+
+    // 当前输出是否 HDR10（IDXGIOutput6；不支持则静默忽略）
+    {
+        IDXGIOutput6* output6 = nullptr;
+        if (SUCCEEDED(output->QueryInterface(__uuidof(IDXGIOutput6), (void**)&output6)) && output6) {
+            DXGI_OUTPUT_DESC1 od1{};
+            if (SUCCEEDED(output6->GetDesc1(&od1)))
+                hdr_ = (od1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+            output6->Release();
+        }
     }
 
     // 采集设备必须在「输出所属适配器」上创建（DuplicateOutput 要求同适配器）
@@ -194,7 +245,7 @@ bool DxgiDesktopCapture::create_duplication() {
         hr = D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0,
                                nullptr, 0, D3D11_SDK_VERSION, &devA_, &fl, &ctxA_);
         if (FAILED(hr)) {
-            std::printf("[capture] D3D11CreateDevice(adapter) failed hr=0x%08X\n", (unsigned)hr);
+            log_error_once(hr, "D3D11CreateDevice(adapter) failed");
             output->Release(); adapter->Release();
             return false;
         }
@@ -208,10 +259,10 @@ bool DxgiDesktopCapture::create_duplication() {
 
     // DuplicateOutput 在 IDXGIOutput1 上（不是 IDXGIOutput）
     IDXGIOutput1* output1 = nullptr;
-    output->QueryInterface(__uuidof(IDXGIOutput1), (void**)&output1);
+    hr = output->QueryInterface(__uuidof(IDXGIOutput1), (void**)&output1);
     output->Release();
-    if (!output1) {
-        std::printf("[capture] QueryInterface(IDXGIOutput1) failed\n");
+    if (FAILED(hr) || !output1) {
+        log_error_once(FAILED(hr) ? hr : E_FAIL, "QueryInterface(IDXGIOutput1) failed");
         adapter->Release();
         return false;
     }
@@ -219,7 +270,7 @@ bool DxgiDesktopCapture::create_duplication() {
     hr = output1->DuplicateOutput(devA_, &dup_);
     output1->Release();
     if (FAILED(hr)) {
-        std::printf("[capture] DuplicateOutput failed hr=0x%08X (busy/session/exclusive?)\n", (unsigned)hr);
+        log_error_once(hr, "DuplicateOutput failed (busy/session/exclusive?)");
         last_error_ = hr;
         dup_ = nullptr;
         adapter->Release();
@@ -227,6 +278,7 @@ bool DxgiDesktopCapture::create_duplication() {
     }
 
     adapter->Release();
+    last_logged_error_ = S_OK;
     std::printf("[capture] duplication OK %ux%u\n", w, h);
     return true;
 }
@@ -242,6 +294,11 @@ bool DxgiDesktopCapture::ensure_shared_textures(UINT w, UINT h, DXGI_FORMAT form
     for (int i = 0; i < 500 && swap_.any_reading(); ++i) Sleep(1);
     if (swap_.any_reading()) return false;   // 超时保护：绝不无限空转
     release_shared_textures();
+    auto fail = [this]() {
+        release_shared_textures();
+        active_ = false;
+        return false;
+    };
 
     for (size_t s = 0; s < swap_.slots.size(); ++s) {
         auto& slot = swap_.slots[s];
@@ -255,13 +312,13 @@ bool DxgiDesktopCapture::ensure_shared_textures(UINT w, UINT h, DXGI_FORMAT form
 
         HRESULT hr = devA_->CreateTexture2D(&td, nullptr, &slot.texA);
         if (FAILED(hr)) {
-            std::printf("[capture] CreateTexture2D slot %zu failed hr=0x%08X\n", s, (unsigned)hr);
-            return false;
+            log_error_once(hr, "CreateTexture2D failed");
+            return fail();
         }
         hr = slot.texA->QueryInterface(__uuidof(IDXGIKeyedMutex), (void**)&slot.mutexA);
         if (FAILED(hr)) {
-            std::printf("[capture] QI mutexA slot %zu failed hr=0x%08X\n", s, (unsigned)hr);
-            return false;
+            log_error_once(hr, "QueryInterface(IDXGIKeyedMutex) failed");
+            return fail();
         }
 
         IDXGIResource* dxgiRes = nullptr;
@@ -270,20 +327,21 @@ bool DxgiDesktopCapture::ensure_shared_textures(UINT w, UINT h, DXGI_FORMAT form
         hr = dxgiRes->GetSharedHandle(&handle);
         dxgiRes->Release();
         if (FAILED(hr)) {
-            std::printf("[capture] GetSharedHandle slot %zu failed hr=0x%08X\n", s, (unsigned)hr);
-            return false;
+            log_error_once(hr, "GetSharedHandle failed");
+            return fail();
         }
 
         // 设备 B 打开共享纹理（ID3D11Device 方法线程安全，可从采集线程调用）
         hr = consumer_dev_->OpenSharedResource(handle, __uuidof(ID3D11Texture2D), (void**)&slot.texB);
         if (FAILED(hr)) {
-            std::printf("[capture] OpenSharedResource slot %zu failed hr=0x%08X\n", s, (unsigned)hr);
-            return false;
+            log_error_once(hr, "OpenSharedResource failed");
+            return fail();
         }
         consumer_dev_->CreateShaderResourceView(slot.texB, nullptr, &slot.srvB);
         slot.texB->QueryInterface(__uuidof(IDXGIKeyedMutex), (void**)&slot.mutexB);
     }
     width_ = w; height_ = h; format_ = format;
+    last_logged_error_ = S_OK;
     return true;
 }
 

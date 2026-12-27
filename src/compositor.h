@@ -4,6 +4,7 @@
 #include <DirectXMath.h>
 #include <unordered_map>
 #include <unordered_set>
+#include <chrono>
 #include "scene.h"
 #include "effect.h"
 
@@ -20,6 +21,9 @@ public:
     void shutdown();
     void render(ID3D11DeviceContext* ctx, ID3D11RenderTargetView* rtv,
                 SceneCollection& collection, float width, float height);
+    void begin_transition(ID3D11Device* dev, ID3D11DeviceContext* ctx,
+                          ID3D11Texture2D* prev_scene_tex, int duration_ms);
+    void cancel_transition();
 
 private:
     struct NestedRT {
@@ -34,6 +38,7 @@ private:
                       float width, float height, int depth);
     void ensure_nested_rt(ID3D11Device* dev, SceneId id, int w, int h);
     void release_nested();
+    void release_transition_texture();
 
     // ---- 多趟后处理（Kawase 模糊 / 投影）乒乓 RT ----
     struct PostRT {
@@ -82,9 +87,19 @@ private:
     ID3D11PixelShader*  post_ps_shadow_blur_v_ = nullptr;
     ID3D11PixelShader*  post_ps_shadow_comp_ = nullptr;
     ID3D11PixelShader*  post_ps_highlight_ = nullptr;   // 鼠标点击圆环
+    ID3D11PixelShader*  post_ps_transition_ = nullptr;  // 场景淡入淡出叠画
     ID3D11Buffer*       highlight_cb_ = nullptr;
     ID3D11Buffer*       post_cb_ = nullptr;
     ID3D11SamplerState* post_sampler_ = nullptr;
+
+    // 场景过渡快照（切场景前上一帧）
+    ID3D11Texture2D* prev_scene_tex_ = nullptr;
+    ID3D11ShaderResourceView* prev_scene_srv_ = nullptr;
+    UINT prev_scene_w_ = 0, prev_scene_h_ = 0;
+    DXGI_FORMAT prev_scene_format_ = DXGI_FORMAT_UNKNOWN;
+    bool transition_active_ = false;
+    std::chrono::steady_clock::time_point transition_start_{};
+    int transition_ms_ = 0;
 };
 
 } // namespace z2z

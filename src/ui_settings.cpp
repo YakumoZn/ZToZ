@@ -319,6 +319,22 @@ void build_settings_modal(UIState& st, AppSettings& settings, Recorder& recorder
                         ImGui::TextDisabled("%s: %dx%d @ %d fps", tr("settings.current_scene"),
                                             scene->width, scene->height, scene->fps);
                 }
+                prop_cell(tr("settings.scene_transition"));
+                const char* transitions[] = {tr("settings.transition_none"), tr("settings.transition_fade")};
+                int trans_idx = settings.scene_transition_type == 1 ? 1 : 0;
+                if (ImGui::Combo("##scene_transition", &trans_idx, transitions, 2))
+                    settings.scene_transition_type = trans_idx;
+                const bool trans_enabled = settings.scene_transition_type != 0;
+                prop_cell(tr("settings.transition_ms"));
+                if (!trans_enabled) ImGui::BeginDisabled();
+                ImGui::SetNextItemWidth(120.0f);
+                if (ImGui::InputInt("##transition_ms", &settings.scene_transition_ms, 10, 50)) {
+                    if (settings.scene_transition_ms < 50) settings.scene_transition_ms = 50;
+                    if (settings.scene_transition_ms > 3000) settings.scene_transition_ms = 3000;
+                }
+                ImGui::SameLine();
+                ImGui::TextDisabled("ms");
+                if (!trans_enabled) ImGui::EndDisabled();
             } else if (st.settings_page == 2) {
                 // 录制后端 + 录屏码率（录屏中锁定）
                 if (recording) ImGui::BeginDisabled();

@@ -3,8 +3,10 @@
 #include <Windows.h>
 #include <objbase.h>
 #include <d3d11.h>
+#include <shellapi.h>
 #include <memory>
 #include <vector>
+#include <mutex>
 #include <cstdio>
 #include <cwchar>
 
@@ -24,6 +26,7 @@
 #include "effects/effect_interface.h"
 #include "audio.h"
 #include "version.h"
+#include "diagnostics.h"
 #include "updater.h"
 #include "hotkey_manager.h"
 #include "tray_icon.h"
@@ -61,9 +64,71 @@ static IDXGISwapChain* g_swap = nullptr;
 static ID3D11RenderTargetView* g_rtv = nullptr;
 static ID3D11Texture2D* g_back_tex = nullptr;
 
+static std::mutex g_drop_mutex;
+static std::vector<std::wstring> g_drop_files;
+
+static std::wstring lower_extension(const std::wstring& path) {
+    const size_t dot = path.find_last_of(L'.');
+    if (dot == std::wstring::npos) return {};
+    std::wstring ext = path.substr(dot + 1);
+    for (auto& c : ext) {
+        if (c >= L'A' && c <= L'Z') c = (wchar_t)(c - L'A' + L'a');
+    }
+    return ext;
+}
+
+static std::wstring file_stem(const std::wstring& path) {
+    const size_t slash = path.find_last_of(L"\\/");
+    std::wstring name = (slash == std::wstring::npos) ? path : path.substr(slash + 1);
+    const size_t dot = name.find_last_of(L'.');
+    if (dot != std::wstring::npos) name = name.substr(0, dot);
+    return name;
+}
+
+static bool is_image_ext(const std::wstring& ext) {
+    return ext == L"png" || ext == L"jpg" || ext == L"jpeg" || ext == L"bmp" || ext == L"webp" || ext == L"gif";
+}
+
+static bool is_media_ext(const std::wstring& ext) {
+    return ext == L"mp4" || ext == L"mov" || ext == L"mkv" || ext == L"webm" ||
+           ext == L"avi" || ext == L"mp3" || ext == L"wav" || ext == L"flac" ||
+           ext == L"ogg" || ext == L"m4a";
+}
+
 static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (z2z::ui_handle_message(h, m, w, l)) return 0;
     if (g_tray.handle_message(h, m, w, l)) return 0;   // 托盘消息（含 TaskbarCreated 重建）
+    if (m == WM_DROPFILES) {
+        HDROP hDrop = (HDROP)w;
+        UINT count = DragQueryFileW(hDrop, 0xFFFFFFFFu, nullptr, 0);
+        std::vector<std::wstring> files;
+        files.reserve(count);
+        for (UINT i = 0; i < count; ++i) {
+            UINT len = DragQueryFileW(hDrop, i, nullptr, 0);
+            if (len == 0) continue;
+            std::wstring path(len + 1, L'\0');
+            UINT got = DragQueryFileW(hDrop, i, path.data(), len + 1);
+            if (got == 0) continue;
+            path.resize(got);
+            files.push_back(std::move(path));
+        }
+        DragFinish(hDrop);
+        if (!files.empty()) {
+            std::lock_guard<std::mutex> lk(g_drop_mutex);
+            for (auto& f : files) g_drop_files.push_back(std::move(f));
+        }
+        return 0;
+    }
+    if (m == WM_DPICHANGED) {
+        const RECT* suggested = reinterpret_cast<const RECT*>(l);
+        if (suggested) {
+            SetWindowPos(h, nullptr, suggested->left, suggested->top,
+                         suggested->right - suggested->left,
+                         suggested->bottom - suggested->top,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        return 0;
+    }
     if (m == WM_HOTKEY) {
         int i = (int)w - 0x1000;
         if (i >= 0 && i < 5) g_pending_action = i + 1;
@@ -272,6 +337,13 @@ int main() {
         if (wcsstr(cl, L"--vcam-unregister")) return vcam_exec_regsvr_direct(true) ? 0 : 1;
     }
 
+    SetConsoleOutputCP(CP_UTF8);
+    SetConsoleCP(CP_UTF8);
+
+    // Per-Monitor V2 DPI 感知；API 不可用或已被外部设置时回退到系统 DPI 感知
+    if (!SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))
+        SetProcessDPIAware();
+
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     setvbuf(stdout, nullptr, _IONBF, 0);
 
@@ -293,6 +365,7 @@ int main() {
         std::puts("device init failed"); return 1;
     }
     g_dev = dev; g_ctx = ctx; g_swap = swap; g_rtv = rtv; g_back_tex = back_tex;
+    DragAcceptFiles(hwnd, TRUE);
 
     // 加载设置（失败则用默认值）；recording_dir 为空时由 recordings_dir() 取默认
     AppSettings settings;
@@ -318,6 +391,8 @@ int main() {
     Compositor comp;
     if (!comp.init(dev)) return 2;
     ui_init(hwnd, dev, ctx);
+    diag_log("env", "ZToZ %s | Windows %s | GPU %s",
+             kAppVersion, diag_windows_version().c_str(), diag_gpu_name(dev).c_str());
 
     // 离屏净画面（画布尺寸来自设置）
     int canvas_w = settings.canvas_width, canvas_h = settings.canvas_height;
@@ -325,6 +400,7 @@ int main() {
     ID3D11RenderTargetView* scene_rtv = nullptr;
     ID3D11ShaderResourceView* scene_srv = nullptr;
     auto create_canvas = [&](int w, int h) {
+        comp.cancel_transition();
         if (scene_srv) { scene_srv->Release(); scene_srv = nullptr; }
         if (scene_rtv) { scene_rtv->Release(); scene_rtv = nullptr; }
         if (scene_tex) { scene_tex->Release(); scene_tex = nullptr; }
@@ -465,7 +541,59 @@ int main() {
         }
         if (!g_running) break;
 
+        // 主循环安全消费 WM_DROPFILES 入队文件（WndProc 内不触碰场景/D3D）
+        {
+            std::vector<std::wstring> dropped;
+            {
+                std::lock_guard<std::mutex> lk(g_drop_mutex);
+                dropped.swap(g_drop_files);
+            }
+            if (!dropped.empty()) {
+                std::wstring project_file;
+                for (const auto& p : dropped) {
+                    if (lower_extension(p) == L"z2z") { project_file = p; break; }
+                }
+                if (!project_file.empty()) {
+                    if (ui_load_project_file(project_file, ui_state, collection, sources, source_list, all_textures, history, queue))
+                        diag_log("import", "project loaded: %s", utf8_from_wide(project_file).c_str());
+                    else
+                        diag_log("import", "project load failed: %s", utf8_from_wide(project_file).c_str());
+                }
+                if (collection.active()) {
+                    for (const auto& p : dropped) {
+                        const std::wstring ext = lower_extension(p);
+                        if (ext == L"z2z") continue;
+                        if (is_image_ext(ext)) {
+                            SourceId sid = ui_import_image_file(p, source_list, sources, all_textures);
+                            if (sid) {
+                                CompositionCommand c;
+                                c.type = CompositionCommand::Type::AddLayer;
+                                c.source = sid;
+                                c.name = utf8_from_wide(file_stem(p));
+                                c.visible = true;
+                                queue.push(c);
+                                diag_log("import", "image: %s", utf8_from_wide(p).c_str());
+                            } else {
+                                diag_log("import", "image failed: %s", utf8_from_wide(p).c_str());
+                            }
+                        } else if (is_media_ext(ext)) {
+                            MediaProps mp;
+                            mp.file_path = utf8_from_wide(p);
+                            CompositionCommand c;
+                            c.type = CompositionCommand::Type::AddMedia;
+                            c.media_props = mp;
+                            c.name = utf8_from_wide(file_stem(p));
+                            c.visible = true;
+                            queue.push(c);
+                            diag_log("import", "media: %s", utf8_from_wide(p).c_str());
+                        }
+                    }
+                }
+            }
+        }
+
         Scene* scene = collection.active();
+        const int scene_index_before = collection.active_index;
 
         // 有效画布尺寸与帧率（跟随合成分辨率时取场景，否则取设置）
         int eff_w = settings.canvas_width, eff_h = settings.canvas_height, eff_fps = settings.fps;
@@ -484,7 +612,23 @@ int main() {
         // 设置中关闭回放缓冲时，安全停止正在运行的实例
         if (replay.running() && !settings.replay_buffer_enabled) replay.stop();
 
+        // 场景列表/热键切场景：先对当前 scene_tex 保存上一帧快照，再让命令队列切换
+        bool transition_started = false;
+        if (ui_state.scene_switch_pending) {
+            if (settings.scene_transition_type == 1 && settings.scene_transition_ms > 0)
+                comp.begin_transition(dev, ctx, scene_tex, settings.scene_transition_ms);
+            transition_started = true;
+            ui_state.scene_switch_pending = false;
+        }
+
         queue.drain_into(collection, sources, (float)canvas_w, (float)canvas_h, &history, ui_state.ui_gesture_active, dev);
+
+        // 其它使 active_index 变化的路径（工程加载/撤销等）也统一补触发过渡
+        if (!transition_started && settings.scene_transition_type == 1 && settings.scene_transition_ms > 0 &&
+            scene_index_before != collection.active_index) {
+            comp.begin_transition(dev, ctx, scene_tex, settings.scene_transition_ms);
+        }
+        scene = collection.active();
 
         // 新建图层自动选中（add_layer 置顶后读 last_added）
         if (Scene* s = collection.active()) {
@@ -612,30 +756,39 @@ int main() {
             replay.capture_frame(ctx, scene_tex);
             streamer.capture_frame(ctx, scene_tex, canvas_w, canvas_h, eff_fps);
 
-            // 统一音频：每帧按真实 dt 混音一次，同时喂给录屏 + 推流（互不抢占），并保持电平表实时
+            // 统一音频：按真实 dt 的采样小数余数累加，必要时分块混音并喂给录屏 + 推流（互不抢占）
             {
                 static std::chrono::steady_clock::time_point last_audio = std::chrono::steady_clock::now();
+                static double audio_frac_acc = 0.0;
                 auto now_a = std::chrono::steady_clock::now();
                 double dt = std::chrono::duration<double>(now_a - last_audio).count();
                 last_audio = now_a;
-                size_t af = (size_t)(48000.0 * dt);
-                if (af < 1) af = 1;
-                if (af > 4800) af = 4800;
-                std::vector<float> abuf(af * 2);
-                std::vector<float> desktop_buf(af * 2), mic_buf(af * 2);
-                AudioBusParams bp;
-                bp.mic_gate_enabled = settings.mic_gate_enabled;
-                bp.mic_gate_threshold_db = settings.mic_gate_threshold_db;
-                bp.audio_ducking_enabled = settings.audio_ducking_enabled;
-                bp.ducking_threshold_db = settings.ducking_threshold_db;
-                bp.ducking_amount_db = settings.ducking_amount_db;
-                mixer.mix(scene, &collection, z0, af, abuf.data(), nullptr,
-                          desktop_buf.data(), mic_buf.data(), &bp);
-                if (recorder.recording() && !recorder.paused())
-                    recorder.push_audio(abuf.data(), desktop_buf.data(), mic_buf.data(), af);
-                replay.push_audio(abuf.data(), af);
-                if (streamer.streaming())
-                    streamer.push_audio_pcm(abuf.data(), af);
+                if (dt < 0.0) dt = 0.0;
+                if (dt > 0.25) dt = 0.25;
+                audio_frac_acc += 48000.0 * dt;
+                size_t total_af = (size_t)audio_frac_acc;
+                audio_frac_acc -= (double)total_af;
+                if (total_af > 0) {
+                    AudioBusParams bp;
+                    bp.mic_gate_enabled = settings.mic_gate_enabled;
+                    bp.mic_gate_threshold_db = settings.mic_gate_threshold_db;
+                    bp.audio_ducking_enabled = settings.audio_ducking_enabled;
+                    bp.ducking_threshold_db = settings.ducking_threshold_db;
+                    bp.ducking_amount_db = settings.ducking_amount_db;
+                    while (total_af > 0) {
+                        size_t af = total_af > 4800 ? 4800 : total_af;
+                        std::vector<float> abuf(af * 2);
+                        std::vector<float> desktop_buf(af * 2), mic_buf(af * 2);
+                        mixer.mix(scene, &collection, z0, af, abuf.data(), nullptr,
+                                  desktop_buf.data(), mic_buf.data(), &bp);
+                        if (recorder.recording() && !recorder.paused())
+                            recorder.push_audio(abuf.data(), desktop_buf.data(), mic_buf.data(), af);
+                        replay.push_audio(abuf.data(), af);
+                        if (streamer.streaming())
+                            streamer.push_audio_pcm(abuf.data(), af);
+                        total_af -= af;
+                    }
+                }
             }
         }
 

@@ -6,6 +6,7 @@
 #include "window_capture.h"
 #include "game_capture.h"
 #include "mouse_highlight.h"
+#include "texture.h"
 #include <d3dcompiler.h>
 #include <algorithm>
 #include <cstdint>
@@ -100,6 +101,12 @@ VSOut VSQuad(VSIn v) {
 }
 
 float4 PSBlit(VSOut i) : SV_TARGET { return tex0.Sample(samp, i.uv); }
+
+float4 PSTransition(VSOut i) : SV_TARGET {
+    float4 c = tex0.Sample(samp, i.uv);
+    float w = C0.x;
+    return float4(c.rgb * w, c.a * w);
+}
 
 float4 PSBlur(VSOut i) : SV_TARGET {
     float2 off = C0.xy * C0.z;
@@ -266,6 +273,8 @@ bool Compositor::init(ID3D11Device* dev) {
 
 void Compositor::shutdown() {
     release_nested();
+    release_transition_texture();
+    shutdown_animated_textures();
     shutdown_post_fx();
     if (depth_)  depth_->Release();
     if (blend_)  blend_->Release();
@@ -326,12 +335,107 @@ static float layer_view_depth(const Layer& l, const Scene* scene, const XMMATRIX
     return XMVectorGetZ(XMVector3TransformCoord(c, view));   // LH：Z 越大越远
 }
 
+void Compositor::release_transition_texture() {
+    if (prev_scene_srv_) { prev_scene_srv_->Release(); prev_scene_srv_ = nullptr; }
+    if (prev_scene_tex_) { prev_scene_tex_->Release(); prev_scene_tex_ = nullptr; }
+    prev_scene_w_ = prev_scene_h_ = 0;
+    prev_scene_format_ = DXGI_FORMAT_UNKNOWN;
+}
+
+void Compositor::cancel_transition() {
+    release_transition_texture();
+    transition_active_ = false;
+    transition_start_ = {};
+    transition_ms_ = 0;
+}
+
+void Compositor::begin_transition(ID3D11Device* dev, ID3D11DeviceContext* ctx,
+                                  ID3D11Texture2D* prev_scene_tex, int duration_ms) {
+    if (!dev || !ctx || !prev_scene_tex || duration_ms <= 0) {
+        cancel_transition();
+        return;
+    }
+    if (duration_ms < 50) duration_ms = 50;
+    if (duration_ms > 3000) duration_ms = 3000;
+
+    D3D11_TEXTURE2D_DESC src{};
+    prev_scene_tex->GetDesc(&src);
+    if (src.Width == 0 || src.Height == 0) {
+        cancel_transition();
+        return;
+    }
+    if (!prev_scene_tex_ || prev_scene_w_ != src.Width || prev_scene_h_ != src.Height ||
+        prev_scene_format_ != src.Format) {
+        release_transition_texture();
+        ID3D11Texture2D* tex = nullptr;
+        ID3D11ShaderResourceView* srv = nullptr;
+        D3D11_TEXTURE2D_DESC td = src;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        td.CPUAccessFlags = 0;
+        td.MiscFlags = 0;
+        if (SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &tex)) && tex) {
+            if (FAILED(dev->CreateShaderResourceView(tex, nullptr, &srv)) || !srv) {
+                tex->Release();
+                tex = nullptr;
+                srv = nullptr;
+            }
+        }
+        if (!tex || !srv) {
+            if (tex) tex->Release();
+            if (srv) srv->Release();
+            transition_active_ = false;
+            return;
+        }
+        prev_scene_tex_ = tex;
+        prev_scene_srv_ = srv;
+        prev_scene_w_ = src.Width;
+        prev_scene_h_ = src.Height;
+        prev_scene_format_ = src.Format;
+    }
+
+    ctx->CopyResource(prev_scene_tex_, prev_scene_tex);
+    transition_start_ = std::chrono::steady_clock::now();
+    transition_ms_ = duration_ms;
+    transition_active_ = true;
+}
+
 void Compositor::render(ID3D11DeviceContext* ctx, ID3D11RenderTargetView* rtv,
                         SceneCollection& collection, float width, float height) {
     Scene* scene = collection.active();
     if (!scene) return;
+    tick_animated_textures(ctx);
     rendered_.clear();
     render_scene(ctx, rtv, *scene, collection, width, height, 0);
+
+    if (!transition_active_) return;
+    if (!prev_scene_srv_ || prev_scene_w_ != (UINT)width || prev_scene_h_ != (UINT)height ||
+        !post_ps_transition_) {
+        cancel_transition();
+        return;
+    }
+    const auto elapsed = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - transition_start_).count();
+    const double duration = (double)transition_ms_ / 1000.0;
+    float t = (duration > 0.0) ? (float)(elapsed / duration) : 1.0f;
+    if (t >= 1.0f) {
+        transition_active_ = false;
+        return;
+    }
+    if (t < 0.0f) t = 0.0f;
+    const float weight = 1.0f - t;
+
+    ctx->OMSetRenderTargets(1, &rtv, nullptr);
+    D3D11_VIEWPORT vp{ 0.0f, 0.0f, width, height, 0.0f, 1.0f };
+    ctx->RSSetViewports(1, &vp);
+    ctx->OMSetBlendState(blend_, nullptr, 0xFFFFFFFF);
+    post_fullscreen_pass(ctx, rtv, post_ps_transition_, prev_scene_srv_, nullptr,
+                         XMFLOAT4(weight, 0.0f, 0.0f, 0.0f),
+                         XMFLOAT4(0.0f, 0.0f, 0.0f, 0.0f),
+                         XMFLOAT4(0.0f, 0.0f, 0.0f, 0.0f),
+                         XMFLOAT4(1.0f, 1.0f, 0.0f, 0.0f));
+    ID3D11ShaderResourceView* nulls[1] = { nullptr };
+    ctx->PSSetShaderResources(0, 1, nulls);
 }
 
 void Compositor::render_scene(ID3D11DeviceContext* ctx, ID3D11RenderTargetView* rtv,
@@ -523,6 +627,7 @@ void Compositor::render_scene(ID3D11DeviceContext* ctx, ID3D11RenderTargetView* 
 
 bool Compositor::init_post_fx(ID3D11Device* dev) {
     ID3DBlob* vsfull = nullptr, * vsquad = nullptr, * psblit = nullptr, * psblur = nullptr;
+    ID3DBlob* pstrans = nullptr;
     ID3DBlob* pssg = nullptr, * pssh = nullptr, * pssv = nullptr, * pssc = nullptr, * hlps = nullptr, * err = nullptr;
     auto compile = [&](const char* entry, const char* target, ID3DBlob** out) -> bool {
         HRESULT hr = D3DCompile(kPostHLSL, (SIZE_T)strlen(kPostHLSL), nullptr, nullptr, nullptr,
@@ -537,6 +642,7 @@ bool Compositor::init_post_fx(ID3D11Device* dev) {
     if (!compile("VSQuad", "vs_4_0", &vsquad)) return false;
     if (!compile("PSBlit", "ps_4_0", &psblit)) return false;
     if (!compile("PSBlur", "ps_4_0", &psblur)) return false;
+    if (!compile("PSTransition", "ps_4_0", &pstrans)) return false;
     if (!compile("PSShadowGen", "ps_4_0", &pssg)) return false;
     if (!compile("PSShadowBlurH", "ps_4_0", &pssh)) return false;
     if (!compile("PSShadowBlurV", "ps_4_0", &pssv)) return false;
@@ -546,11 +652,12 @@ bool Compositor::init_post_fx(ID3D11Device* dev) {
     dev->CreateVertexShader(vsquad->GetBufferPointer(), vsquad->GetBufferSize(), nullptr, &post_vs_quad_);
     dev->CreatePixelShader(psblit->GetBufferPointer(), psblit->GetBufferSize(), nullptr, &post_ps_blit_);
     dev->CreatePixelShader(psblur->GetBufferPointer(), psblur->GetBufferSize(), nullptr, &post_ps_blur_);
+    dev->CreatePixelShader(pstrans->GetBufferPointer(), pstrans->GetBufferSize(), nullptr, &post_ps_transition_);
     dev->CreatePixelShader(pssg->GetBufferPointer(), pssg->GetBufferSize(), nullptr, &post_ps_shadow_gen_);
     dev->CreatePixelShader(pssh->GetBufferPointer(), pssh->GetBufferSize(), nullptr, &post_ps_shadow_blur_h_);
     dev->CreatePixelShader(pssv->GetBufferPointer(), pssv->GetBufferSize(), nullptr, &post_ps_shadow_blur_v_);
     dev->CreatePixelShader(pssc->GetBufferPointer(), pssc->GetBufferSize(), nullptr, &post_ps_shadow_comp_);
-    vsfull->Release(); vsquad->Release(); psblit->Release(); psblur->Release();
+    vsfull->Release(); vsquad->Release(); psblit->Release(); psblur->Release(); pstrans->Release();
     pssg->Release(); pssh->Release(); pssv->Release(); pssc->Release();
 
     // 鼠标点击高亮圆环着色器（仅 PS，复用 post_vs_full_ 全屏 VS）
@@ -581,6 +688,7 @@ void Compositor::shutdown_post_fx() {
     if (post_sampler_) post_sampler_->Release();
     if (highlight_cb_) highlight_cb_->Release();
     if (post_ps_highlight_) post_ps_highlight_->Release();
+    if (post_ps_transition_) post_ps_transition_->Release();
     if (post_cb_) post_cb_->Release();
     if (post_ps_shadow_comp_) post_ps_shadow_comp_->Release();
     if (post_ps_shadow_blur_v_) post_ps_shadow_blur_v_->Release();
@@ -598,6 +706,7 @@ void Compositor::shutdown_post_fx() {
     }
     post_sampler_ = nullptr;
     post_cb_ = nullptr;
+    post_ps_transition_ = nullptr;
     post_ps_shadow_comp_ = nullptr;
     post_ps_shadow_blur_v_ = nullptr;
     post_ps_shadow_blur_h_ = nullptr;

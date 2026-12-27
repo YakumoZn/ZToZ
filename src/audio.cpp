@@ -18,6 +18,16 @@ using namespace DirectX;
 
 static const CLSID kCLSID_MMDeviceEnumerator = {0xBCDE0395, 0xE52F, 0x467C, {0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E}};
 
+static bool process_is_alive(DWORD pid) {
+    if (!pid) return false;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return GetLastError() == ERROR_ACCESS_DENIED;
+    DWORD code = 0;
+    const BOOL ok = GetExitCodeProcess(h, &code);
+    CloseHandle(h);
+    return ok && code == STILL_ACTIVE;
+}
+
 // 目标格式：48kHz / 2ch / float32
 static WAVEFORMATEXTENSIBLE make_wave_format() {
     WAVEFORMATEXTENSIBLE wf{};
@@ -76,50 +86,8 @@ std::vector<AudioDeviceInfo> enum_audio_devices(bool loopback) {
 
 bool WasapiAudioCapture::init(bool loopback, const std::string& device_id) {
     shutdown();
-
-    IMMDeviceEnumerator* en = nullptr;
-    if (FAILED(CoCreateInstance(kCLSID_MMDeviceEnumerator, nullptr, CLSCTX_ALL,
-                                __uuidof(IMMDeviceEnumerator), (void**)&en))) return false;
-    IMMDevice* dev = nullptr;
-    if (!device_id.empty()) {
-        IMMDeviceCollection* coll = nullptr;
-        if (SUCCEEDED(en->EnumAudioEndpoints(loopback ? eRender : eCapture, DEVICE_STATE_ACTIVE, &coll))) {
-            UINT n = 0;
-            coll->GetCount(&n);
-            for (UINT i = 0; i < n && !dev; ++i) {
-                IMMDevice* d = nullptr;
-                if (SUCCEEDED(coll->Item(i, &d))) {
-                    LPWSTR id = nullptr;
-                    d->GetId(&id);
-                    if (id && utf8_from_wide(id) == device_id) dev = d; else d->Release();
-                    if (id) CoTaskMemFree(id);
-                }
-            }
-            coll->Release();
-        }
-    }
-    if (!dev) en->GetDefaultAudioEndpoint(loopback ? eRender : eCapture, eConsole, &dev);
-    en->Release();
-    if (!dev) return false;
-
-    if (FAILED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void**)&client_))) {
-        dev->Release(); return false;
-    }
-
-    WAVEFORMATEXTENSIBLE wf = make_wave_format();
-    DWORD flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-    if (loopback) flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
-    HRESULT hr = client_->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 100000, 0, &wf.Format, nullptr);
-    if (FAILED(hr)) {
-        std::printf("[audio] IAudioClient::Initialize failed 0x%08X\n", (unsigned)hr);
-        client_->Release(); client_ = nullptr; dev->Release(); return false;
-    }
-    if (FAILED(client_->GetService(__uuidof(IAudioCaptureClient), (void**)&cap_))) {
-        client_->Release(); client_ = nullptr; dev->Release(); return false;
-    }
-    client_->Start();
-    dev->Release();
-
+    loopback_ = loopback;
+    device_id_ = device_id;
     ring_.resize(kRingFloats);
     head_ = count_ = 0;
     running_ = true;
@@ -127,23 +95,117 @@ bool WasapiAudioCapture::init(bool loopback, const std::string& device_id) {
     return true;
 }
 
+bool WasapiAudioCapture::open_client() {
+    release_client();
+
+    IMMDeviceEnumerator* en = nullptr;
+    if (FAILED(CoCreateInstance(kCLSID_MMDeviceEnumerator, nullptr, CLSCTX_ALL,
+                                __uuidof(IMMDeviceEnumerator), (void**)&en))) return false;
+    IMMDevice* dev = nullptr;
+    if (!device_id_.empty()) {
+        IMMDeviceCollection* coll = nullptr;
+        if (SUCCEEDED(en->EnumAudioEndpoints(loopback_ ? eRender : eCapture, DEVICE_STATE_ACTIVE, &coll))) {
+            UINT n = 0;
+            coll->GetCount(&n);
+            for (UINT i = 0; i < n && !dev; ++i) {
+                IMMDevice* d = nullptr;
+                if (SUCCEEDED(coll->Item(i, &d))) {
+                    LPWSTR id = nullptr;
+                    d->GetId(&id);
+                    if (id && utf8_from_wide(id) == device_id_) dev = d; else d->Release();
+                    if (id) CoTaskMemFree(id);
+                }
+            }
+            coll->Release();
+        }
+    }
+    if (!dev && device_id_.empty())
+        en->GetDefaultAudioEndpoint(loopback_ ? eRender : eCapture, eConsole, &dev);
+    en->Release();
+    if (!dev) return false;
+
+    if (FAILED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void**)&client_))) {
+        dev->Release();
+        return false;
+    }
+
+    WAVEFORMATEXTENSIBLE wf = make_wave_format();
+    DWORD flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+    if (loopback_) flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
+    HRESULT hr = client_->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 100000, 0, &wf.Format, nullptr);
+    if (FAILED(hr)) {
+        release_client();
+        dev->Release();
+        return false;
+    }
+    if (FAILED(client_->GetService(__uuidof(IAudioCaptureClient), (void**)&cap_))) {
+        release_client();
+        dev->Release();
+        return false;
+    }
+    dev->Release();
+    if (FAILED(client_->Start())) {
+        release_client();
+        return false;
+    }
+    return true;
+}
+
 void WasapiAudioCapture::shutdown() {
     running_ = false;
     if (thread_.joinable()) thread_.join();
-    if (client_) { client_->Stop(); }
+    release_client();
+}
+
+void WasapiAudioCapture::release_client() {
+    if (client_) client_->Stop();
     if (cap_) { cap_->Release(); cap_ = nullptr; }
     if (client_) { client_->Release(); client_ = nullptr; }
 }
 
+void WasapiAudioCapture::wait_retry(DWORD ms) {
+    for (DWORD waited = 0; waited < ms && running_.load(); waited += 50) Sleep(50);
+}
+
 void WasapiAudioCapture::loop() {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    bool ever_opened = false;
+    bool waiting_reconnect = false;
     while (running_) {
+        if (!client_ || !cap_) {
+            if (!open_client()) {
+                wait_retry(ever_opened ? 1000 : 2000);
+                continue;
+            }
+            if (waiting_reconnect) {
+                std::printf("[audio] WASAPI capture reconnected\n");
+                fflush(stdout);
+                waiting_reconnect = false;
+            }
+            ever_opened = true;
+        }
+
         UINT32 packet_frames = 0;
-        while (SUCCEEDED(cap_->GetNextPacketSize(&packet_frames)) && packet_frames > 0) {
+        HRESULT hr = cap_->GetNextPacketSize(&packet_frames);
+        if (FAILED(hr)) {
+            if (ever_opened) {
+                std::printf("[audio] WASAPI device lost hr=0x%08X, reconnecting\n", (unsigned)hr);
+                fflush(stdout);
+                waiting_reconnect = true;
+            }
+            release_client();
+            wait_retry(1000);
+            continue;
+        }
+
+        bool lost = false;
+        while (packet_frames > 0) {
             BYTE* data = nullptr;
             UINT32 frames = 0;
             DWORD flags = 0;
-            HRESULT hr = cap_->GetBuffer(&data, &frames, &flags, nullptr, nullptr);
-            if (SUCCEEDED(hr) && data && frames > 0) {
+            hr = cap_->GetBuffer(&data, &frames, &flags, nullptr, nullptr);
+            if (FAILED(hr)) { lost = true; break; }
+            if (data && frames > 0) {
                 {
                     std::lock_guard<std::mutex> lk(mtx_);
                     size_t cap = ring_.size();
@@ -163,13 +225,25 @@ void WasapiAudioCapture::loop() {
                         }
                     }
                 }
-                cap_->ReleaseBuffer(frames);
-            } else {
-                break;
             }
+            cap_->ReleaseBuffer(frames);
+            hr = cap_->GetNextPacketSize(&packet_frames);
+            if (FAILED(hr)) { lost = true; break; }
+        }
+        if (lost) {
+            if (ever_opened) {
+                std::printf("[audio] WASAPI device lost hr=0x%08X, reconnecting\n", (unsigned)hr);
+                fflush(stdout);
+                waiting_reconnect = true;
+            }
+            release_client();
+            wait_retry(1000);
+            continue;
         }
         Sleep(1);
     }
+    release_client();
+    CoUninitialize();
 }
 
 void WasapiAudioCapture::read(float* dst, size_t frames) {
@@ -240,7 +314,11 @@ bool ProcessLoopbackCapture::init(DWORD pid) {
 void ProcessLoopbackCapture::shutdown() {
     running_ = false;
     if (thread_.joinable()) thread_.join();
-    if (client_) { client_->Stop(); }
+    release_client();
+}
+
+void ProcessLoopbackCapture::release_client() {
+    if (client_) client_->Stop();
     if (cap_) { cap_->Release(); cap_ = nullptr; }
     if (client_) { client_->Release(); client_ = nullptr; }
 }
@@ -291,40 +369,60 @@ void ProcessLoopbackCapture::loop() {
     if (FAILED(client_->GetService(__uuidof(IAudioCaptureClient), (void**)&cap_))) {
         client_->Release(); client_ = nullptr; failed_ = true; running_ = false; CoUninitialize(); return;
     }
-    client_->Start();
+    if (FAILED(client_->Start())) {
+        release_client();
+        failed_ = true;
+        running_ = false;
+        CoUninitialize();
+        return;
+    }
 
+    ULONGLONG next_pid_check = GetTickCount64() + 500;
     while (running_) {
+        if (GetTickCount64() >= next_pid_check) {
+            next_pid_check = GetTickCount64() + 500;
+            if (!process_is_alive(pid_)) {
+                failed_ = true;
+                break;
+            }
+        }
         UINT32 packet_frames = 0;
-        while (SUCCEEDED(cap_->GetNextPacketSize(&packet_frames)) && packet_frames > 0) {
+        hr = cap_->GetNextPacketSize(&packet_frames);
+        if (FAILED(hr)) { failed_ = true; break; }
+        while (packet_frames > 0) {
             BYTE* data = nullptr;
             UINT32 frames = 0;
             DWORD f = 0;
             HRESULT h2 = cap_->GetBuffer(&data, &frames, &f, nullptr, nullptr);
-            if (SUCCEEDED(h2) && data && frames > 0) {
-                {
-                    std::lock_guard<std::mutex> lk(mtx_);
-                    size_t cap = ring_.size();
-                    const float* srcf = (const float*)data;
-                    size_t n = (size_t)frames * 2;
-                    if (f & AUDCLNT_BUFFERFLAGS_SILENT) {
-                        for (size_t i = 0; i < n; ++i) {
-                            size_t w = (head_ + count_) % cap;
-                            ring_[w] = 0.0f;
-                            if (count_ < cap) count_++; else head_ = (head_ + 1) % cap;
-                        }
-                    } else {
-                        for (size_t i = 0; i < n; ++i) {
-                            size_t w = (head_ + count_) % cap;
-                            ring_[w] = srcf[i];
-                            if (count_ < cap) count_++; else head_ = (head_ + 1) % cap;
-                        }
+            if (FAILED(h2)) { failed_ = true; break; }
+            if (data && frames > 0) {
+                std::lock_guard<std::mutex> lk(mtx_);
+                size_t cap = ring_.size();
+                const float* srcf = (const float*)data;
+                size_t n = (size_t)frames * 2;
+                if (f & AUDCLNT_BUFFERFLAGS_SILENT) {
+                    for (size_t i = 0; i < n; ++i) {
+                        size_t w = (head_ + count_) % cap;
+                        ring_[w] = 0.0f;
+                        if (count_ < cap) count_++; else head_ = (head_ + 1) % cap;
+                    }
+                } else {
+                    for (size_t i = 0; i < n; ++i) {
+                        size_t w = (head_ + count_) % cap;
+                        ring_[w] = srcf[i];
+                        if (count_ < cap) count_++; else head_ = (head_ + 1) % cap;
                     }
                 }
-                cap_->ReleaseBuffer(frames);
-            } else break;
+            }
+            cap_->ReleaseBuffer(frames);
+            hr = cap_->GetNextPacketSize(&packet_frames);
+            if (FAILED(hr)) { failed_ = true; break; }
         }
+        if (failed_.load()) break;
         Sleep(1);
     }
+    release_client();
+    running_ = false;
     CoUninitialize();
 }
 

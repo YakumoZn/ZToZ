@@ -4,6 +4,7 @@
 #include "browser_installer.h"
 #include "window_capture.h"
 #include "game_capture.h"
+#include "capture.h"
 #include "camera_source.h"
 #include <cctype>
 
@@ -903,6 +904,10 @@ void build_properties_panel(UIState& st, Scene& scene, SceneCollection& collecti
                     queue.push(c);
                 }
             }
+        }
+        if (auto* capture = dynamic_cast<DxgiCaptureSource*>(l->source.get())) {
+            if (capture->is_hdr())
+                ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.3f, 1.0f), "%s", tr("capture.hdr_warning"));
         }
     }
 

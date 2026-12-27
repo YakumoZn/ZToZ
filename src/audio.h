@@ -35,6 +35,11 @@ public:
 
 private:
     void loop();
+    bool open_client();
+    void release_client();
+    void wait_retry(DWORD ms);
+    bool loopback_ = false;
+    std::string device_id_;
 
     IAudioClient* client_ = nullptr;
     IAudioCaptureClient* cap_ = nullptr;
@@ -60,6 +65,7 @@ public:
 
 private:
     void loop();
+    void release_client();
     DWORD pid_ = 0;
     IAudioClient* client_ = nullptr;
     IAudioCaptureClient* cap_ = nullptr;

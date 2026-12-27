@@ -35,6 +35,7 @@ struct UIState {
     bool show_layers = true;
     bool show_properties = true;
     bool show_mixer = true;
+    bool show_transitions = false;
     bool show_controls = true;
     bool layout_initialized = false; // 首次运行是否已排布默认工作区
     std::string pending_language;    // 语言切换延迟到帧首应用（避免帧中 i18n_load 失效 tr() 指针）
@@ -45,6 +46,10 @@ struct UIState {
     double status_msg_until = 0.0;       // 到期时间（ImGui::GetTime()）
     bool show_update = false;            // 更新提示弹窗（当前是否打开）
     bool update_seen = false;            // 本会话是否已提示过更新
+    bool show_diagnostics = false;       // 诊断信息浮动窗口
+    std::string diag_notice;             // 诊断导出结果提示
+    bool diag_notice_ok = false;
+    bool scene_switch_pending = false;   // 场景列表/热键切场景请求（main 在 drain 前触发过渡）
 
     // 录制失败模态提示（展示 recorder.last_error()）
     bool show_rec_error = false;
@@ -141,6 +146,20 @@ void ui_build(UIState& st, SceneCollection& collection, CompositionCommandQueue&
 
 void ui_render(ID3D11DeviceContext* ctx);
 bool ui_handle_message(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+
+// 场景切换统一入口（场景列表 / 场景热键共用）；main 在 drain 前根据 pending 触发过渡
+void ui_switch_scene(UIState& st, SceneCollection& collection, CompositionCommandQueue& queue, int index);
+
+// 拖入文件导入与工程加载复用入口
+SourceId ui_import_image_file(const std::wstring& path,
+                              std::vector<std::shared_ptr<Z2ZSource>>& source_list,
+                              SourceRegistry& registry,
+                              std::vector<ID3D11ShaderResourceView*>& textures);
+bool ui_load_project_file(const std::wstring& path, UIState& st, SceneCollection& collection,
+                          SourceRegistry& registry,
+                          std::vector<std::shared_ptr<Z2ZSource>>& source_list,
+                          std::vector<ID3D11ShaderResourceView*>& textures,
+                          History& history, CompositionCommandQueue& queue);
 
 // 全局动作封装（控制面板 / 全局热键 / 托盘菜单共用，保证 FFmpeg 弹窗/分辨率跟随/空 URL 校验一致）
 void ui_action_toggle_record(UIState& st, AppSettings& settings, Recorder& recorder, const Scene* scene);

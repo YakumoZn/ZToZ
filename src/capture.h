@@ -33,6 +33,7 @@ public:
     SyncResult begin_read(SharedFrameSlot*& out) { return swap_.begin_read(out); }
     void end_read(SharedFrameSlot* slot) { swap_.end_read(slot); }
     bool active() const { return active_.load(); }
+    bool is_hdr() const { return hdr_.load(); }
     HRESULT last_acquire_hr() const { return swap_.last_acquire_hr(); }
     HRESULT last_error() const { return last_error_.load(); }
     UINT width() const { return width_; }
@@ -45,6 +46,7 @@ private:
     bool ensure_shared_textures(UINT w, UINT h, DXGI_FORMAT format);
     void release_shared_textures();
     void release_capture_device();
+    void log_error_once(HRESULT hr, const char* msg);
     // 光标合成
     bool ensure_cursor_rs(UINT w, UINT h);
     void release_cursor_rs();
@@ -80,11 +82,14 @@ private:
     std::thread thread_;
     std::atomic<bool> running_{false};
     std::atomic<bool> active_{false};
+    std::atomic<bool> hdr_{false};            // 当前输出为 HDR10（IDXGIOutput6 ColorSpace）
     std::atomic<HRESULT> last_error_{S_OK};   // 最近一次 DuplicateOutput / AcquireNextFrame 失败码
+    HRESULT last_logged_error_ = S_OK;        // 仅采集线程访问，错误日志去重
     UINT width_ = 0, height_ = 0;
     DXGI_FORMAT format_ = DXGI_FORMAT_UNKNOWN;
     bool logged_frame_info_ = false;   // 是否已打印过一次桌面帧格式
     bool first_published_ = false;     // 是否已发布过第一帧
+    bool device_reset_pending_ = false; // 采集设备丢失后等待读端退出再释放共享纹理
 };
 
 // 可被 Layer 引用的采集源（Z2ZSource 多态）
@@ -95,10 +100,11 @@ public:
         return (bool)capture_;
     }
     void shutdown() { capture_.reset(); }
+    bool is_hdr() const { return capture_ && capture_->is_hdr(); }
 
     HRESULT begin_read(ID3D11ShaderResourceView*& srv) override {
         SharedFrameSlot* slot = nullptr;
-        if (!capture_ || capture_->begin_read(slot) != SyncResult::Ok) {
+        if (!capture_ || !capture_->active() || capture_->begin_read(slot) != SyncResult::Ok) {
             current_ = nullptr;
             if (!logged_fail_) {
                 std::printf("[capture] begin_read timeout hr=0x%08X (waiting first frame)\n",

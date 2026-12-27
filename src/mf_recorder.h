@@ -69,6 +69,8 @@ private:
 
     ID3D11Device* dev_ = nullptr;
     ID3D11Texture2D* staging_[2] = { nullptr, nullptr };
+    LONGLONG staging_pts_[2] = {0, 0};
+    LONGLONG last_video_pts_ = -1;
     int cur_ = 0;
     bool first_frame_ = true;
     UINT width_ = 0, height_ = 0;
@@ -90,7 +92,7 @@ private:
     static const size_t kVideoQCap = 8;
     std::mutex aq_mtx_;
     std::deque<MfAudioChunk> audio_q_;
-    static const size_t kAudioQCap = 64;
+    static const size_t kAudioQCap = 128;
 
     // MF 对象（start/stop 主线程创建，writer 线程独占使用）
     IMFByteStream* byte_stream_ = nullptr;

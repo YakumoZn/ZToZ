@@ -18,6 +18,8 @@ using Microsoft::WRL::ComPtr;
 using Microsoft::WRL::Wrappers::HStringReference;
 
 bool WgcCapture::init(ID3D11Device* dev, ID3D11DeviceContext* ctx, HWND hwnd) {
+    release_engine();
+    consecutive_errors_ = 0;
     if (own_ctx_ && ctx_) { ctx_->Release(); ctx_ = nullptr; own_ctx_ = false; }
     dev_ = dev; ctx_ = ctx;
     if (!ctx_ && dev_) { dev_->GetImmediateContext(&ctx_); own_ctx_ = true; }
@@ -26,6 +28,8 @@ bool WgcCapture::init(ID3D11Device* dev, ID3D11DeviceContext* ctx, HWND hwnd) {
 }
 
 bool WgcCapture::init(ID3D11Device* dev, ID3D11DeviceContext* ctx, HMONITOR monitor) {
+    release_engine();
+    consecutive_errors_ = 0;
     if (own_ctx_ && ctx_) { ctx_->Release(); ctx_ = nullptr; own_ctx_ = false; }
     dev_ = dev; ctx_ = ctx;
     if (!ctx_ && dev_) { dev_->GetImmediateContext(&ctx_); own_ctx_ = true; }
@@ -42,6 +46,9 @@ void WgcCapture::shutdown() {
     ctx_ = nullptr; own_ctx_ = false;
     dev_ = nullptr;
     if (ro_initialized_) { RoUninitialize(); ro_initialized_ = false; }
+    hwnd_ = nullptr;
+    monitor_ = nullptr;
+    consecutive_errors_ = 0;
 }
 
 void WgcCapture::release_engine() {
@@ -53,6 +60,7 @@ void WgcCapture::release_engine() {
 
 bool WgcCapture::create_engine() {
     HRESULT hr;
+    auto fail = [this]() { release_engine(); return false; };
     if (!ro_initialized_) {
         hr = RoInitialize(RO_INIT_MULTITHREADED);
         if (SUCCEEDED(hr)) ro_initialized_ = true;
@@ -64,24 +72,24 @@ bool WgcCapture::create_engine() {
     if (SUCCEEDED(dev_->QueryInterface(IID_PPV_ARGS(&mt)))) mt->SetMultithreadProtected(TRUE);
 
     ComPtr<IDXGIDevice> dxgi_dev;
-    if (FAILED(dev_->QueryInterface(IID_PPV_ARGS(&dxgi_dev)))) return false;
+    if (FAILED(dev_->QueryInterface(IID_PPV_ARGS(&dxgi_dev)))) return fail();
     ComPtr<IInspectable> inspect;
-    if (FAILED(CreateDirect3D11DeviceFromDXGIDevice(dxgi_dev.Get(), &inspect))) return false;
-    if (FAILED(inspect.As(&winrt_dev_))) return false;
+    if (FAILED(CreateDirect3D11DeviceFromDXGIDevice(dxgi_dev.Get(), &inspect))) return fail();
+    if (FAILED(inspect.As(&winrt_dev_))) return fail();
 
     // 采集目标：GraphicsCaptureItem（经 IGraphicsCaptureItemInterop）
     HStringReference item_class(L"Windows.Graphics.Capture.GraphicsCaptureItem");
     ComPtr<IGraphicsCaptureItemInterop> interop;
-    if (FAILED(RoGetActivationFactory(item_class.Get(), IID_PPV_ARGS(&interop)))) return false;
+    if (FAILED(RoGetActivationFactory(item_class.Get(), IID_PPV_ARGS(&interop)))) return fail();
     ComPtr<abi_capture::IGraphicsCaptureItem> item;
     if (hwnd_) hr = interop->CreateForWindow(hwnd_, IID_PPV_ARGS(&item));
     else       hr = interop->CreateForMonitor(monitor_, IID_PPV_ARGS(&item));
-    if (FAILED(hr)) return false;
+    if (FAILED(hr)) return fail();
 
     // FreeThreaded 帧池（免 DispatcherQueue）
     HStringReference pool_class(L"Windows.Graphics.Capture.Direct3D11CaptureFramePool");
     ComPtr<abi_capture::IDirect3D11CaptureFramePoolStatics2> pool_stat;
-    if (FAILED(RoGetActivationFactory(pool_class.Get(), IID_PPV_ARGS(&pool_stat)))) return false;
+    if (FAILED(RoGetActivationFactory(pool_class.Get(), IID_PPV_ARGS(&pool_stat)))) return fail();
 
     ABI::Windows::Graphics::SizeInt32 sz{};
     item->get_Size(&sz);
@@ -89,11 +97,11 @@ bool WgcCapture::create_engine() {
     hr = pool_stat->CreateFreeThreaded(winrt_dev_.Get(),
                                        abi_directx::DirectXPixelFormat_B8G8R8A8UIntNormalized,
                                        2, sz, &pool_);
-    if (FAILED(hr)) return false;
+    if (FAILED(hr)) return fail();
 
-    if (FAILED(pool_->CreateCaptureSession(item.Get(), &session_))) return false;
+    if (FAILED(pool_->CreateCaptureSession(item.Get(), &session_))) return fail();
     apply_session_options();
-    if (FAILED(session_->StartCapture())) return false;
+    if (FAILED(session_->StartCapture())) return fail();
 
     item_ = item;
     src_w_ = (UINT)sz.Width; src_h_ = (UINT)sz.Height;
@@ -143,9 +151,10 @@ HRESULT WgcCapture::acquire_frame(ID3D11ShaderResourceView*& srv, int& out_w, in
     for (int i = 0; i < 8; ++i) {
         ComPtr<abi_capture::IDirect3D11CaptureFrame> frame;
         HRESULT hr = pool_->TryGetNextFrame(frame.GetAddressOf());
-        if (FAILED(hr)) break;
-        if (!frame) break;   // 队列空：立即非阻塞返回
+        if (FAILED(hr)) { ++consecutive_errors_; break; }
+        if (!frame) { consecutive_errors_ = 0; break; }   // 队列空：立即非阻塞返回
         latest = frame;
+        consecutive_errors_ = 0;
     }
     if (!latest) return return_cached();
 
@@ -170,9 +179,13 @@ HRESULT WgcCapture::acquire_frame(ID3D11ShaderResourceView*& srv, int& out_w, in
 
     // 内容尺寸变化 → Recreate 帧池；本帧丢弃，下一帧取新尺寸
     if ((UINT)sw != src_w_ || (UINT)sh != src_h_) {
-        src_w_ = (UINT)sw; src_h_ = (UINT)sh;
         ABI::Windows::Graphics::SizeInt32 nsz{ sw, sh };
-        pool_->Recreate(winrt_dev_.Get(), abi_directx::DirectXPixelFormat_B8G8R8A8UIntNormalized, 2, nsz);
+        HRESULT rehr = pool_->Recreate(winrt_dev_.Get(), abi_directx::DirectXPixelFormat_B8G8R8A8UIntNormalized, 2, nsz);
+        if (FAILED(rehr)) {
+            ++consecutive_errors_;
+            return return_cached();
+        }
+        src_w_ = (UINT)sw; src_h_ = (UINT)sh;
         return return_cached();
     }
 

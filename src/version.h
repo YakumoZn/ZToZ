@@ -3,10 +3,10 @@
 
 namespace z2z {
 
-inline constexpr const char* kAppVersion = "0.4.3";
+inline constexpr const char* kAppVersion = "0.4.4";
 inline constexpr const char* kGithubRepo = "YakumoZn/ZToZ";
 
-// 统一窗口标题：Z2z 0.3.1
+// 统一窗口标题：Z2z 0.4.4
 inline std::string app_window_title() {
     return std::string("Z2z ") + kAppVersion;
 }

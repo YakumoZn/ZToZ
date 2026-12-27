@@ -26,6 +26,8 @@ struct AppSettings {
     int canvas_height = 720;
     int fps = 60;                     // 30 / 60
     bool follow_scene_resolution = true;  // 跟随当前合成分辨率/帧率
+    int scene_transition_type = 1;    // 0 = 无，1 = 淡入淡出
+    int scene_transition_ms = 300;    // 50–3000ms
 
     // 输出
     std::string recording_dir;        // UTF-8；空 = 默认系统“视频”(Videos) 目录

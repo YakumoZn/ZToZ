@@ -23,6 +23,10 @@ bool is_camera_subtype(const GUID& g) {
     return g == MFVideoFormat_YUY2 || g == MFVideoFormat_MJPG || g == MFVideoFormat_NV12;
 }
 
+void wait_or_stop(std::atomic<bool>& running, DWORD ms) {
+    for (DWORD waited = 0; waited < ms && running.load(); waited += 50) Sleep(50);
+}
+
 } // namespace
 
 std::vector<CameraDevice> CameraSource::enumerate_devices() {
@@ -139,12 +143,27 @@ void CameraSource::reopen() { reopen_requested_ = true; }
 
 bool CameraSource::open_device(const std::string& symlink, int w, int h, int fps) {
     release_device();
-    if (symlink.empty()) { status_ = CameraStatus::NoDevice; return false; }
+
+    // 原 symbolic_link 优先；设备重插后链接变化或从未指定链接时，按上次枚举索引回退。
+    auto devs = enumerate_devices();
+    int found = -1;
+    for (int i = 0; i < (int)devs.size(); ++i) {
+        if (devs[i].symbolic_link == symlink) { found = i; break; }
+    }
+    if (found >= 0) device_index_ = found;
+    std::string use_link = symlink;
+    if (use_link.empty() || found < 0) {
+        if (!devs.empty()) {
+            if (device_index_ < 0 || device_index_ >= (int)devs.size()) device_index_ = 0;
+            use_link = devs[device_index_].symbolic_link;
+        }
+    }
+    if (use_link.empty()) { status_ = CameraStatus::NoDevice; return false; }
 
     IMFAttributes* attrs = nullptr;
     MFCreateAttributes(&attrs, 2);
     attrs->SetGUID(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID);
-    attrs->SetString(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, wide_from_utf8(symlink).c_str());
+    attrs->SetString(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, wide_from_utf8(use_link).c_str());
     IMFMediaSource* src = nullptr;
     HRESULT hr = MFCreateDeviceSource(attrs, &src);
     attrs->Release();
@@ -199,7 +218,7 @@ void CameraSource::thread_loop() {
         if (!reader_) {
             status_ = CameraStatus::Connecting;
             if (!open_device(props_.symbolic_link, props_.width, props_.height, props_.fps)) {
-                Sleep(400);   // 退避重试（占用/断开时持续探测）
+                wait_or_stop(running_, 1500);   // 重连退避（占用/断开时持续探测）
                 continue;
             }
         }
@@ -208,16 +227,19 @@ void CameraSource::thread_loop() {
         IMFSample* sample = nullptr;
         HRESULT hr = reader_->ReadSample((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, nullptr, &flags, nullptr, &sample);
         if (FAILED(hr)) {
+            if (sample) sample->Release();
+            sample = nullptr;
             release_device();
             status_ = (hr == E_ACCESSDENIED) ? CameraStatus::InUse : CameraStatus::Disconnected;
-            Sleep(400);
+            wait_or_stop(running_, 1500);
             continue;
         }
         if (flags & MF_SOURCE_READERF_ERROR) {
             if (sample) sample->Release();
+            sample = nullptr;
             release_device();
             status_ = CameraStatus::Disconnected;
-            Sleep(400);
+            wait_or_stop(running_, 1500);
             continue;
         }
         if (sample) {

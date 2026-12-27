@@ -68,6 +68,12 @@ bool load_settings(AppSettings& s, const wchar_t* path) {
     if (j.contains("canvas_height"))      s.canvas_height = j["canvas_height"].get<int>();
     if (j.contains("fps"))                s.fps = j["fps"].get<int>();
     if (j.contains("follow_scene_resolution")) s.follow_scene_resolution = j["follow_scene_resolution"].get<bool>();
+    s.scene_transition_type = j.value("scene_transition_type", 1);
+    if (s.scene_transition_type < 0) s.scene_transition_type = 0;
+    if (s.scene_transition_type > 1) s.scene_transition_type = 1;
+    s.scene_transition_ms = j.value("scene_transition_ms", 300);
+    if (s.scene_transition_ms < 50) s.scene_transition_ms = 50;
+    if (s.scene_transition_ms > 3000) s.scene_transition_ms = 3000;
     if (j.contains("recording_dir"))      s.recording_dir = j["recording_dir"].get<std::string>();
     if (j.contains("ffmpeg_path"))        s.ffmpeg_path = j["ffmpeg_path"].get<std::string>();
     if (j.contains("encoder"))            s.encoder = j["encoder"].get<std::string>();
@@ -134,6 +140,8 @@ bool save_settings(const AppSettings& s, const wchar_t* path) {
     j["canvas_height"] = s.canvas_height;
     j["fps"] = s.fps;
     j["follow_scene_resolution"] = s.follow_scene_resolution;
+    j["scene_transition_type"] = s.scene_transition_type;
+    j["scene_transition_ms"] = s.scene_transition_ms;
     j["recording_dir"] = s.recording_dir;
     j["ffmpeg_path"] = s.ffmpeg_path;
     j["encoder"] = s.encoder;

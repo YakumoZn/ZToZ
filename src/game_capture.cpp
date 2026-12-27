@@ -102,6 +102,7 @@ void GameCaptureSource::apply_props(const GameCaptureProps& p) {
     wgc_.hide_border = p.hide_border;
     if (mode_changed || target_changed) {
         detach();
+        was_iconic_ = false;
         last_poll_ = {};
         hotkey_prev_ = false;
     } else if (cursor_changed || border_changed) {
@@ -125,8 +126,14 @@ bool GameCaptureSource::good_window(HWND h) const {
 HWND GameCaptureSource::pick_target() {
     if (props_.mode == 1) {   // SpecificWindow：按 exe/class/title 重连
         // 目标仍有效且进程名匹配：直接复用，避免每帧 EnumWindows
-        if (target_ && IsWindow(target_) && !current_exe_.empty() && current_exe_ == props_.target_exe)
+        if (target_ && IsWindow(target_) && !current_exe_.empty() && current_exe_ == props_.target_exe) {
+            // 隐藏启动器切真正游戏窗：不可见且未最小化时，允许按配置重新查找可见窗口
+            if (!IsWindowVisible(target_) && !IsIconic(target_)) {
+                HWND found = find_window_by_match(props_.target_exe, props_.target_class, props_.target_title, nullptr);
+                return found ? found : target_;
+            }
             return target_;
+        }
         return find_window_by_match(props_.target_exe, props_.target_class, props_.target_title, nullptr);
     }
     if (props_.mode == 2) {   // HotkeyForeground：边沿触发
@@ -159,8 +166,12 @@ void GameCaptureSource::attach(HWND h) {
     wgc_.shutdown();
     if (wgc_.init(dev_, ctx_, target_)) {
         using_dxgi_ = false;
+        last_retry_ = {};
         status_ = "WGC";
         std::printf("[game_capture] attach %s (hwnd=%p)\n", current_exe_.c_str(), (void*)target_);
+    } else {
+        status_ = "WGC retry";
+        last_retry_ = std::chrono::steady_clock::now();
     }
 }
 
@@ -171,19 +182,30 @@ void GameCaptureSource::detach() {
     target_monitor_ = nullptr;
     current_exe_.clear();
     status_ = "waiting";
+    was_iconic_ = false;
+    logged_fs_mismatch_ = false;
+    width = 0;
+    height = 0;
+    last_retry_ = {};
+    dxgi_cooldown_until_ = {};
+    last_poll_ = {};
 }
 
 void GameCaptureSource::start_dxgi_fallback(HMONITOR monitor) {
     if (using_dxgi_) return;
-    wgc_.shutdown();
     HMONITOR m = monitor ? monitor : (target_ ? MonitorFromWindow(target_, MONITOR_DEFAULTTONEAREST) : nullptr);
+    const auto now = std::chrono::steady_clock::now();
     dxgi_shared_ = acquire_shared_dxgi_capture(dev_, m);
     if (dxgi_shared_) {
+        wgc_.shutdown();
         using_dxgi_ = true;
         dxgi_monitor_ = m;
-        dxgi_start_ = std::chrono::steady_clock::now();
+        dxgi_start_ = now;
+        dxgi_cooldown_until_ = {};
         status_ = "DXGI 兜底";
         std::printf("[game_capture] enter DXGI fallback (monitor=%p)\n", (void*)m);
+    } else {
+        dxgi_cooldown_until_ = now + std::chrono::seconds(3);
     }
 }
 
@@ -204,13 +226,26 @@ HRESULT GameCaptureSource::begin_read(ID3D11ShaderResourceView*& srv) {
     if (t != target_) attach(t);
     if (!target_) return E_FAIL;
 
+    auto now = std::chrono::steady_clock::now();
+
+    // 底层 WGC 连续取帧失败：先关闭旧引擎，交给下面的统一重试路径重建
+    if (!using_dxgi_ && wgc_.is_failed()) {
+        wgc_.shutdown();
+        last_retry_ = {};
+        status_ = "WGC retry";
+    }
+
     // 最小化 → 恢复边沿：重建 WGC 会话（WinRT 在最小化窗口上创建的会话恢复后可能永久停帧）
     bool iconic = IsIconic(target_) != 0;
     if (!iconic && was_iconic_ && !using_dxgi_) {
         wgc_.shutdown();
         if (wgc_.init(dev_, ctx_, target_)) {
             last_frame_ = std::chrono::steady_clock::now();
+            last_retry_ = {};
             status_ = "WGC";
+        } else {
+            last_retry_ = std::chrono::steady_clock::now();
+            status_ = "WGC retry";
         }
     }
     was_iconic_ = iconic;
@@ -224,20 +259,20 @@ HRESULT GameCaptureSource::begin_read(ID3D11ShaderResourceView*& srv) {
     GetWindowThreadProcessId(target_, &tgt_pid);
     bool covered = (fg && fg != target_ && fg_pid != tgt_pid && !is_noise_window(fg) &&
                     MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) == cur_mon);
-    bool want_dxgi = props_.dxgi_fallback && fs_visible && !covered;
+    now = std::chrono::steady_clock::now();
+    bool want_dxgi = props_.dxgi_fallback && fs_visible && !covered && now >= dxgi_cooldown_until_;
 
     // 诊断：前台即目标但 is_fullscreen 判 false（仅状态变化打印一次坐标）
-    static bool logged_fs_mismatch = false;
-    if (fg == target_ && !fs_visible && !logged_fs_mismatch) {
+    if (fg == target_ && !fs_visible && !logged_fs_mismatch_) {
         MONITORINFO mi{}; mi.cbSize = sizeof(mi);
         GetMonitorInfoW(cur_mon, &mi);
         RECT wr{}; GetWindowRect(target_, &wr);
         std::printf("[game_capture] fg==target but not fullscreen: win=(%d,%d,%d,%d) mon=(%d,%d,%d,%d)\n",
                     (int)wr.left, (int)wr.top, (int)wr.right, (int)wr.bottom,
                     (int)mi.rcMonitor.left, (int)mi.rcMonitor.top, (int)mi.rcMonitor.right, (int)mi.rcMonitor.bottom);
-        logged_fs_mismatch = true;
+        logged_fs_mismatch_ = true;
     } else if (fg != target_ || fs_visible) {
-        logged_fs_mismatch = false;
+        logged_fs_mismatch_ = false;
     }
 
     // 状态迁移（单一真相源）
@@ -247,47 +282,88 @@ HRESULT GameCaptureSource::begin_read(ID3D11ShaderResourceView*& srv) {
         stop_dxgi_fallback();
         if (!iconic) {
             wgc_.shutdown();
-            last_frame_ = std::chrono::steady_clock::now();
-            if (wgc_.init(dev_, ctx_, target_)) status_ = "WGC";
+            last_frame_ = now;
+            if (wgc_.init(dev_, ctx_, target_)) {
+                last_retry_ = {};
+                status_ = "WGC";
+            } else {
+                last_retry_ = now;
+                status_ = "WGC retry";
+            }
         }
     } else if (using_dxgi_ && cur_mon != dxgi_monitor_) {
         stop_dxgi_fallback();
         start_dxgi_fallback(cur_mon);
     }
 
-    if (!using_dxgi_) {
-        if (!wgc_.active()) {
-            if (want_dxgi) start_dxgi_fallback(cur_mon);
-            else return E_FAIL;
-        } else {
-            ID3D11ShaderResourceView* wsrv = nullptr;
-            int w = 0, h = 0;
-            HRESULT whr = wgc_.acquire_frame(wsrv, w, h);
-            if (SUCCEEDED(whr)) {
-                if (whr == S_OK) last_frame_ = std::chrono::steady_clock::now();
-                width = w; height = h;
-                status_ = "WGC";
-                srv = wsrv; return S_OK;
-            }
-            return E_FAIL;
-        }
-    }
-
-    if (using_dxgi_ && dxgi_shared_) {
+    if (using_dxgi_) {
+        if (!dxgi_shared_) return E_FAIL;
         SharedFrameSlot* slot = nullptr;
         if (dxgi_shared_->begin_read(slot) == SyncResult::Ok && slot) {
             dxgi_slot_ = slot;
             width = (int)dxgi_shared_->width(); height = (int)dxgi_shared_->height();
+            last_frame_ = std::chrono::steady_clock::now();
             status_ = "DXGI 兜底";
             srv = slot->srvB; return S_OK;
         }
-        auto now = std::chrono::steady_clock::now();
-        if (now - dxgi_start_ > std::chrono::milliseconds(2000)) {
-            char buf[80];
-            snprintf(buf, sizeof(buf), "DXGI 兜底失败 hr=0x%08X", (unsigned)dxgi_shared_->last_error());
-            status_ = buf;
+        const auto now_dxgi = std::chrono::steady_clock::now();
+        const bool never_ok = last_frame_ < dxgi_start_;
+        const bool stalled = never_ok
+            ? (now_dxgi - dxgi_start_ > std::chrono::milliseconds(2000))
+            : (now_dxgi - last_frame_ > std::chrono::milliseconds(2000));
+        if (stalled) {
+            stop_dxgi_fallback();
+            dxgi_cooldown_until_ = now_dxgi + std::chrono::seconds(3);
+            if (!iconic) {
+                wgc_.shutdown();
+                if (wgc_.init(dev_, ctx_, target_)) {
+                    last_frame_ = now_dxgi;
+                    last_retry_ = {};
+                    status_ = "WGC";
+                } else {
+                    last_retry_ = now_dxgi;
+                    status_ = "WGC retry";
+                }
+            } else {
+                status_ = "waiting";
+            }
         }
         return E_FAIL;
+    }
+
+    if (!wgc_.active()) {
+        const auto now_retry = std::chrono::steady_clock::now();
+        const bool dxgi_ready = props_.dxgi_fallback && fs_visible && !covered &&
+                                now_retry >= dxgi_cooldown_until_;
+        if (dxgi_ready) return E_FAIL;   // 同帧已经尝试过 DXGI，避免重复获取
+        if (!iconic) {
+            if (last_retry_.time_since_epoch().count() == 0 ||
+                now_retry - last_retry_ >= std::chrono::milliseconds(500)) {
+                if (wgc_.init(dev_, ctx_, target_)) {
+                    last_frame_ = now_retry;
+                    last_retry_ = {};
+                    status_ = "WGC";
+                } else {
+                    last_retry_ = now_retry;
+                    status_ = "WGC retry";
+                    return E_FAIL;
+                }
+            } else {
+                return E_FAIL;
+            }
+        } else {
+            return E_FAIL;
+        }
+    }
+
+    ID3D11ShaderResourceView* wsrv = nullptr;
+    int w = 0, h = 0;
+    HRESULT whr = wgc_.acquire_frame(wsrv, w, h);
+    if (SUCCEEDED(whr)) {
+        if (whr == S_OK) last_frame_ = std::chrono::steady_clock::now();
+        width = w; height = h;
+        status_ = "WGC";
+        srv = wsrv; return S_OK;
     }
     return E_FAIL;
 }

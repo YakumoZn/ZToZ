@@ -25,6 +25,7 @@ public:
     // 采集最新帧到输出纹理（BGRA），返回 SRV 与尺寸；失败可重试。
     HRESULT acquire_frame(ID3D11ShaderResourceView*& srv, int& out_w, int& out_h);
     bool active() const { return item_ != nullptr; }
+    bool is_failed() const { return consecutive_errors_ >= 5; }
 
     bool is_hwnd() const { return hwnd_ != nullptr; }
     HWND hwnd() const { return hwnd_; }
@@ -59,6 +60,7 @@ private:
     ID3D11ShaderResourceView* out_srv_ = nullptr;
     UINT out_w_ = 0, out_h_ = 0;
     UINT src_w_ = 0, src_h_ = 0;    // 最近一次帧内容尺寸
+    int consecutive_errors_ = 0;    // TryGetNextFrame 连续失败 / Recreate 失败计数
 };
 
 } // namespace z2z
