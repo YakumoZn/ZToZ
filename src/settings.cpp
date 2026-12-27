@@ -1,4 +1,5 @@
 #include "settings.h"
+#include "diagnostics.h"
 #include <nlohmann/json.hpp>
 #include <fstream>
 #include <cstdio>
@@ -127,10 +128,12 @@ bool load_settings(AppSettings& s, const wchar_t* path) {
         float v = j["snap_distance_px"].get<float>();
         s.snap_distance_px = (v < 0.0f) ? 0.0f : ((v > 100.0f) ? 100.0f : v);
     }
+    diag_set_redact_secret(s.rtmp_key);
     return true;
 }
 
 bool save_settings(const AppSettings& s, const wchar_t* path) {
+    diag_set_redact_secret(s.rtmp_key);
     json j;
     j["hide_from_capture"] = s.hide_from_capture;
     j["language"] = s.language;

@@ -18,8 +18,13 @@ struct DiagInfo {
     std::string vcam;
 };
 
-// 同时输出 stdout 并入 300 条环形缓存的低频诊断日志
+// 同时输出 stdout 并入 600 条环形缓存的诊断日志
 void diag_log(const char* tag, const char* fmt, ...);
+
+// stdout 分流 tee：初始化后捕获全仓 printf/stdout 到诊断面板与 z2z_latest.log
+void diag_init_capture(const std::wstring& exe_dir);
+void diag_shutdown_capture();
+void diag_set_redact_secret(const std::string& rtmp_key);
 
 // 强制脱敏：替换推流码，并掩码 rtmp/rtmps URL 的末段路径
 std::string diag_sanitize(const std::string& text, const std::string& rtmp_key);
@@ -32,7 +37,7 @@ std::string diag_windows_version();
 std::string diag_build_summary(const DiagInfo& info, const std::string& rtmp_key);
 std::string diag_build_report(const DiagInfo& info, const std::string& rtmp_key);
 
-// 复制最近日志（时间顺序，最多 300 条）
+// 复制最近日志（时间顺序，最多 600 条）
 std::vector<std::string> diag_logs_snapshot();
 
 } // namespace z2z

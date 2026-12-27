@@ -5,6 +5,7 @@
 #include "streamer.h"
 #include "hotkey_manager.h"
 #include "ffmpeg_installer.h"
+#include "browser_installer.h"
 #include <shellapi.h>
 #include <cstring>
 
@@ -404,6 +405,18 @@ void build_settings_modal(UIState& st, AppSettings& settings, Recorder& recorder
                     if (!settings.ffmpeg_path.empty()) {
                         ImGui::SameLine();
                         if (ImGui::Button(tr("ffmpeg.clear"))) settings.ffmpeg_path.clear();
+                    }
+                    if (fs.status == 4 && !fs.error.empty()) {
+                        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.35f, 0.35f, 1.0f));
+                        ImGui::TextWrapped("%s", fs.error.c_str());
+                        ImGui::PopStyleColor();
+                    }
+                    // 浏览器扩展下载/解压失败同样透出技术原因（复用现有状态区，不新增翻译 key）。
+                    const BrowserInstallState bs = browser_install_snapshot();
+                    if (bs.status == BrowserInstallStatus::Failed && !bs.error.empty()) {
+                        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.35f, 0.35f, 1.0f));
+                        ImGui::TextWrapped("browser: %s", bs.error.c_str());
+                        ImGui::PopStyleColor();
                     }
 
                     prop_cell(tr("settings.rate_control"));

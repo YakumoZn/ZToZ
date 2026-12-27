@@ -6,6 +6,7 @@
 #include <thread>
 #include <vector>
 #include <cstdio>
+#include <cerrno>
 
 #pragma comment(lib, "winhttp.lib")
 
@@ -51,64 +52,173 @@ static std::wstring z2z_dir() {
     return b + L"\\z2z";
 }
 
-// WinHTTP 流式下载到 out_path（跟随重定向，实时更新进度，支持取消）
-static bool http_download(const std::wstring& url, const std::wstring& out_path) {
-    HINTERNET session = WinHttpOpen(L"ZToZ/0.3.1", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+struct HttpHandle {
+    HINTERNET h = nullptr;
+    explicit HttpHandle(HINTERNET v = nullptr) : h(v) {}
+    ~HttpHandle() { if (h) WinHttpCloseHandle(h); }
+    HttpHandle(const HttpHandle&) = delete;
+    HttpHandle& operator=(const HttpHandle&) = delete;
+};
+
+static HINTERNET open_http_session(const wchar_t* ua) {
+    HINTERNET session = WinHttpOpen(ua, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                     WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!session) { set_error("WinHttpOpen"); return false; }
+    if (session) return session;
+    const DWORD auto_err = GetLastError();
+    std::printf("[browser] WinHttpOpen(AUTOMATIC_PROXY) failed err=%lu; trying IE proxy config\n",
+                (unsigned long)auto_err);
+    WINHTTP_CURRENT_USER_IE_PROXY_CONFIG ie{};
+    if (WinHttpGetIEProxyConfigForCurrentUser(&ie)) {
+        if (ie.lpszProxy) {
+            std::printf("[browser] WinHttpOpen fallback: IE static proxy\n");
+            session = WinHttpOpen(ua, WINHTTP_ACCESS_TYPE_NAMED_PROXY,
+                                  ie.lpszProxy, ie.lpszProxyBypass, 0);
+        }
+        if (ie.lpszProxy) GlobalFree(ie.lpszProxy);
+        if (ie.lpszProxyBypass) GlobalFree(ie.lpszProxyBypass);
+        if (ie.lpszAutoConfigUrl) GlobalFree(ie.lpszAutoConfigUrl);
+    } else {
+        std::printf("[browser] WinHttpGetIEProxyConfigForCurrentUser failed err=%lu\n",
+                    (unsigned long)GetLastError());
+    }
+    if (!session) {
+        std::printf("[browser] WinHttpOpen fallback: DEFAULT_PROXY\n");
+        session = WinHttpOpen(ua, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                              WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    }
+    return session;
+}
+
+static void configure_http_session(HINTERNET session) {
+    WinHttpSetTimeouts(session, 15000, 15000, 30000, 60000);
+    DWORD redirect = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+    WinHttpSetOption(session, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof(redirect));
+    DWORD protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+#ifdef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3
+    protocols |= WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+#endif
+    if (!WinHttpSetOption(session, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols, sizeof(protocols))) {
+        DWORD tls12 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+        WinHttpSetOption(session, WINHTTP_OPTION_SECURE_PROTOCOLS, &tls12, sizeof(tls12));
+    }
+}
+
+// WinHTTP 流式下载到 out_path（AUTOMATIC_PROXY + IE 代理回退，跟随重定向，支持取消）
+static bool http_download(const std::wstring& url, const std::wstring& out_path) {
+    std::printf("[browser] download start\n");
+    HttpHandle session(open_http_session(L"ZToZ/0.4.4"));
+    if (!session.h) {
+        const std::string e = "WinHttpOpen failed err=" + std::to_string((unsigned long)GetLastError());
+        set_error(e);
+        std::printf("[browser] %s\n", e.c_str());
+        return false;
+    }
+    configure_http_session(session.h);
 
     URL_COMPONENTS uc{};
     uc.dwStructSize = sizeof(uc);
-    wchar_t host[256] = {}, path[2048] = {};
+    wchar_t host[256] = {}, path[2048] = {}, extra[1024] = {};
     uc.lpszHostName = host; uc.dwHostNameLength = 256;
     uc.lpszUrlPath = path; uc.dwUrlPathLength = 2048;
+    uc.lpszExtraInfo = extra; uc.dwExtraInfoLength = 1024;
 
-    bool ok = false;
-    if (WinHttpCrackUrl(url.c_str(), 0, 0, &uc)) {
-        DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
-        HINTERNET conn = WinHttpConnect(session, host, uc.nPort, 0);
-        if (conn) {
-            HINTERNET req = WinHttpOpenRequest(conn, L"GET", path, nullptr, WINHTTP_NO_REFERER,
-                                               WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
-            if (req) {
-                // 跟随重定向
-                DWORD pol = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
-                WinHttpSetOption(req, WINHTTP_OPTION_REDIRECT_POLICY, &pol, sizeof(pol));
-                DWORD t = 30000;
-                WinHttpSetTimeouts(req, t, t, t, t);
-                if (WinHttpSendRequest(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0)
-                    && WinHttpReceiveResponse(req, nullptr)) {
-                    DWORD status = 0, sz = sizeof(status);
-                    WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                                        WINHTTP_HEADER_NAME_BY_INDEX, &status, &sz, WINHTTP_NO_HEADER_INDEX);
-                    if (status == 200) {
-                        DWORD cl = 0, csz = sizeof(cl);
-                        if (WinHttpQueryHeaders(req, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
-                                                WINHTTP_HEADER_NAME_BY_INDEX, &cl, &csz, WINHTTP_NO_HEADER_INDEX))
-                            g_total = cl;
-                        FILE* f = _wfopen(out_path.c_str(), L"wb");
-                        if (f) {
-                            std::vector<char> buf(64 * 1024);
-                            ok = true;
-                            while (!g_cancel) {
-                                DWORD avail = 0;
-                                if (!WinHttpQueryDataAvailable(req, &avail) || avail == 0) break;
-                                DWORD read = 0;
-                                if (!WinHttpReadData(req, buf.data(), (DWORD)buf.size(), &read) || read == 0) { ok = false; break; }
-                                fwrite(buf.data(), 1, read, f);
-                                g_downloaded += read;
-                            }
-                            fclose(f);
-                            if (g_cancel) { ok = false; set_error("cancelled"); }
-                        } else { set_error("open file"); }
-                    } else { set_error("HTTP " + std::to_string(status)); }
-                } else { set_error("request"); }
-                WinHttpCloseHandle(req);
-            }
-            WinHttpCloseHandle(conn);
+    if (!WinHttpCrackUrl(url.c_str(), 0, 0, &uc)) {
+        set_error("URL parse failed");
+        std::printf("[browser] URL parse failed\n");
+        return false;
+    }
+    std::wstring full_path(path);
+    if (extra[0]) full_path += extra;
+    DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
+    HttpHandle conn(WinHttpConnect(session.h, host, uc.nPort, 0));
+    if (!conn.h) {
+        const std::string e = "WinHttpConnect failed err=" + std::to_string((unsigned long)GetLastError());
+        set_error(e);
+        std::printf("[browser] %s\n", e.c_str());
+        return false;
+    }
+    HttpHandle req(WinHttpOpenRequest(conn.h, L"GET", full_path.c_str(), nullptr, WINHTTP_NO_REFERER,
+                                      WINHTTP_DEFAULT_ACCEPT_TYPES, flags));
+    if (!req.h) {
+        const std::string e = "WinHttpOpenRequest failed err=" + std::to_string((unsigned long)GetLastError());
+        set_error(e);
+        std::printf("[browser] %s\n", e.c_str());
+        return false;
+    }
+    if (!WinHttpSendRequest(req.h, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+        !WinHttpReceiveResponse(req.h, nullptr)) {
+        const std::string e = "WinHttpSend/Receive failed err=" + std::to_string((unsigned long)GetLastError());
+        set_error(e);
+        std::printf("[browser] %s\n", e.c_str());
+        return false;
+    }
+
+    DWORD status = 0, sz = sizeof(status);
+    if (!WinHttpQueryHeaders(req.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                             WINHTTP_HEADER_NAME_BY_INDEX, &status, &sz, WINHTTP_NO_HEADER_INDEX)) {
+        const std::string e = "WinHttpQueryHeaders(status) failed err=" + std::to_string((unsigned long)GetLastError());
+        set_error(e);
+        std::printf("[browser] %s\n", e.c_str());
+        return false;
+    }
+    std::printf("[browser] http status=%lu\n", (unsigned long)status);
+    if (status != 200) {
+        const std::string e = "HTTP " + std::to_string((unsigned long)status);
+        set_error(e);
+        std::printf("[browser] %s\n", e.c_str());
+        return false;
+    }
+    DWORD cl = 0, csz = sizeof(cl);
+    if (WinHttpQueryHeaders(req.h, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+                            WINHTTP_HEADER_NAME_BY_INDEX, &cl, &csz, WINHTTP_NO_HEADER_INDEX))
+        g_total = cl;
+    FILE* f = _wfopen(out_path.c_str(), L"wb");
+    if (!f) {
+        const std::string e = "open output failed errno=" + std::to_string(errno);
+        set_error(e);
+        std::printf("[browser] %s\n", e.c_str());
+        return false;
+    }
+    std::vector<char> buf(64 * 1024);
+    bool ok = true;
+    while (!g_cancel) {
+        DWORD avail = 0;
+        if (!WinHttpQueryDataAvailable(req.h, &avail)) {
+            const std::string e = "WinHttpQueryDataAvailable failed err=" + std::to_string((unsigned long)GetLastError());
+            set_error(e);
+            std::printf("[browser] %s\n", e.c_str());
+            ok = false;
+            break;
         }
-    } else { set_error("url"); }
-    WinHttpCloseHandle(session);
+        if (avail == 0) break;
+        DWORD to_read = avail < buf.size() ? avail : (DWORD)buf.size();
+        DWORD read = 0;
+        if (!WinHttpReadData(req.h, buf.data(), to_read, &read) || read == 0) {
+            const std::string e = "WinHttpReadData failed err=" + std::to_string((unsigned long)GetLastError());
+            set_error(e);
+            std::printf("[browser] %s\n", e.c_str());
+            ok = false;
+            break;
+        }
+        if (fwrite(buf.data(), 1, read, f) != read) {
+            const std::string e = "fwrite failed errno=" + std::to_string(errno);
+            set_error(e);
+            std::printf("[browser] %s\n", e.c_str());
+            ok = false;
+            break;
+        }
+        g_downloaded += (long long)read;
+    }
+    fclose(f);
+    if (g_cancel) { ok = false; set_error("cancelled"); std::printf("[browser] download cancelled\n"); }
+    if (ok && g_total.load() > 0 && g_downloaded.load() != g_total.load()) {
+        const std::string e = "incomplete download got=" + std::to_string(g_downloaded.load()) +
+                              " expected=" + std::to_string(g_total.load());
+        set_error(e);
+        std::printf("[browser] %s\n", e.c_str());
+        ok = false;
+    }
+    if (ok) std::printf("[browser] download complete bytes=%lld\n", g_downloaded.load());
     return ok;
 }
 
@@ -121,13 +231,20 @@ static bool extract_zip(const std::wstring& zip, const std::wstring& dir) {
     STARTUPINFOW si{}; si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
     if (!CreateProcessW(nullptr, buf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-        set_error("tar.exe");
+        const std::string e = "extract start failed err=" + std::to_string((unsigned long)GetLastError());
+        set_error(e);
+        std::printf("[browser] %s\n", e.c_str());
         return false;
     }
     WaitForSingleObject(pi.hProcess, INFINITE);
     DWORD ec = 0; GetExitCodeProcess(pi.hProcess, &ec);
     CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
-    return ec == 0;
+    std::printf("[browser] extract tar exit=%lu\n", (unsigned long)ec);
+    if (ec != 0) {
+        set_error("extract failed tar exit=" + std::to_string((unsigned long)ec));
+        return false;
+    }
+    return true;
 }
 
 void browser_install_start() {
@@ -138,6 +255,7 @@ void browser_install_start() {
     g_total = 0;
     set_error("");
 
+    std::printf("[browser] install start\n");
     std::thread([]() {
         std::wstring z2z = z2z_dir();
         CreateDirectoryW(z2z.c_str(), nullptr);
@@ -146,11 +264,15 @@ void browser_install_start() {
 
         std::wstring url(kBrowserModuleUrl, kBrowserModuleUrl + strlen(kBrowserModuleUrl));
         if (!http_download(url, zip)) {
+            std::printf("[browser] download failed\n");
+            DeleteFileW(zip.c_str());
             g_status = (int)BrowserInstallStatus::Failed;
             return;
         }
         g_status = (int)BrowserInstallStatus::Extracting;
+        std::printf("[browser] extract start\n");
         if (!extract_zip(zip, dir)) {
+            std::printf("[browser] extract failed\n");
             g_status = (int)BrowserInstallStatus::Failed;
             DeleteFileW(zip.c_str());
             return;
@@ -162,12 +284,14 @@ void browser_install_start() {
         std::wstring dll = dir + L"\\libcef.dll";
         if (GetFileAttributesW(exe.c_str()) == INVALID_FILE_ATTRIBUTES ||
             GetFileAttributesW(dll.c_str()) == INVALID_FILE_ATTRIBUTES) {
-            set_error("verify failed");
+            set_error("verify failed: z2z_browser.exe or libcef.dll missing");
+            std::printf("[browser] verify failed: z2z_browser.exe or libcef.dll missing\n");
             g_status = (int)BrowserInstallStatus::Failed;
             return;
         }
         g_done_edge = true;
         g_status = (int)BrowserInstallStatus::Done;
+        std::printf("[browser] install complete\n");
     }).detach();
 }
 

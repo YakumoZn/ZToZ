@@ -189,6 +189,9 @@ void GameCaptureSource::detach() {
     last_retry_ = {};
     dxgi_cooldown_until_ = {};
     last_poll_ = {};
+    want_dxgi_candidate_ = false;
+    want_dxgi_stable_ = false;
+    want_dxgi_since_ = {};
 }
 
 void GameCaptureSource::start_dxgi_fallback(HMONITOR monitor) {
@@ -210,6 +213,8 @@ void GameCaptureSource::start_dxgi_fallback(HMONITOR monitor) {
 }
 
 void GameCaptureSource::stop_dxgi_fallback() {
+    const bool was_active = using_dxgi_ || dxgi_shared_ || dxgi_slot_;
+    if (!was_active) return;   // 未处于 DXGI 兜底：绝不清理/打印，避免进入/退出日志伪循环
     if (dxgi_slot_ && dxgi_shared_) { dxgi_shared_->end_read(dxgi_slot_); dxgi_slot_ = nullptr; }
     dxgi_shared_.reset();
     dxgi_monitor_ = nullptr;
@@ -260,7 +265,17 @@ HRESULT GameCaptureSource::begin_read(ID3D11ShaderResourceView*& srv) {
     bool covered = (fg && fg != target_ && fg_pid != tgt_pid && !is_noise_window(fg) &&
                     MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) == cur_mon);
     now = std::chrono::steady_clock::now();
-    bool want_dxgi = props_.dxgi_fallback && fs_visible && !covered && now >= dxgi_cooldown_until_;
+    const bool want_dxgi_raw = props_.dxgi_fallback && fs_visible && !covered && now >= dxgi_cooldown_until_;
+    // 迟滞防抖：目标状态连续稳定 300ms 才提交 WGC <-> DXGI 迁移，杜绝前后台/噪声窗切换时每帧重建。
+    if (want_dxgi_raw != want_dxgi_candidate_) {
+        want_dxgi_candidate_ = want_dxgi_raw;
+        want_dxgi_since_ = now;
+    }
+    if (want_dxgi_candidate_ != want_dxgi_stable_ &&
+        now - want_dxgi_since_ >= std::chrono::milliseconds(300)) {
+        want_dxgi_stable_ = want_dxgi_candidate_;
+    }
+    const bool want_dxgi = want_dxgi_stable_;
 
     // 诊断：前台即目标但 is_fullscreen 判 false（仅状态变化打印一次坐标）
     if (fg == target_ && !fs_visible && !logged_fs_mismatch_) {
@@ -280,6 +295,7 @@ HRESULT GameCaptureSource::begin_read(ID3D11ShaderResourceView*& srv) {
         start_dxgi_fallback(cur_mon);
     } else if (!want_dxgi && using_dxgi_) {
         stop_dxgi_fallback();
+        dxgi_cooldown_until_ = now + std::chrono::seconds(3);   // 退出后冷却，杜绝短时间反复重建
         if (!iconic) {
             wgc_.shutdown();
             last_frame_ = now;
@@ -293,7 +309,7 @@ HRESULT GameCaptureSource::begin_read(ID3D11ShaderResourceView*& srv) {
         }
     } else if (using_dxgi_ && cur_mon != dxgi_monitor_) {
         stop_dxgi_fallback();
-        start_dxgi_fallback(cur_mon);
+        dxgi_cooldown_until_ = now + std::chrono::seconds(3);   // 跨屏切换同走迟滞冷却，防边界抖动循环
     }
 
     if (using_dxgi_) {
@@ -333,9 +349,8 @@ HRESULT GameCaptureSource::begin_read(ID3D11ShaderResourceView*& srv) {
 
     if (!wgc_.active()) {
         const auto now_retry = std::chrono::steady_clock::now();
-        const bool dxgi_ready = props_.dxgi_fallback && fs_visible && !covered &&
-                                now_retry >= dxgi_cooldown_until_;
-        if (dxgi_ready) return E_FAIL;   // 同帧已经尝试过 DXGI，避免重复获取
+        const bool dxgi_ready = want_dxgi;
+        if (dxgi_ready) return E_FAIL;   // 已判定走 DXGI（含稳定迟滞/冷却），避免同帧再重建 WGC
         if (!iconic) {
             if (last_retry_.time_since_epoch().count() == 0 ||
                 now_retry - last_retry_ >= std::chrono::milliseconds(500)) {

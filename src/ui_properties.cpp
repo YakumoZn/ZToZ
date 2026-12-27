@@ -637,16 +637,20 @@ static void build_effect_stack(UIState& st, Layer* l, CompositionCommandQueue& q
                                                       ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
         const float inner_max_x = row_w - pad_x;
 
-        // 第 1 行：折叠箭头 → 启用复选框
-        ImGui::SetCursorPos(ImVec2(pad_x, pad_y));
+        // 第 1 行：显式锚定 [折叠箭头] -> [启用复选框] -> [效果名称] 的 x 坐标。
+        // 不能依赖 SameLine()/GetCursorPosX()：ImGui 在该自定义 BeginChild 中上一项结束后
+        // 当前 cursor 已回到下一行起点，标题会与左侧折叠/复选框叠在同一个 x。
+        const float x_fold = pad_x;
+        const float x_check = x_fold + btn_sz + gap;
+        const float x_title = x_check + btn_sz + gap;
+        ImGui::SetCursorPos(ImVec2(x_fold, pad_y));
         if (ImGui::Button(open ? "v" : ">", ImVec2(btn_sz, btn_sz))) open = !open;
-        ImGui::SameLine();
+        ImGui::SetCursorPos(ImVec2(x_check, pad_y));
         bool enabled = fx.enabled;
         if (ImGui::Checkbox("##en", &enabled)) {
             CompositionCommand c; c.type = CompositionCommand::Type::SetLayerEffectEnabled;
             c.layer = l->id; c.effect_instance = fx.instance_id; c.effect_enabled = enabled; queue.push(c);
         }
-        const float left_end_x = ImGui::GetCursorPosX();
 
         auto draw_title = [&](float x0, float max_w) {
             if (max_w <= 12.0f) return;
@@ -679,7 +683,7 @@ static void build_effect_stack(UIState& st, Layer* l, CompositionCommandQueue& q
             const float x_del = inner_max_x - btn_sz;
             const float x_dn = x_del - gap - btn_sz;
             const float x_up = x_dn - gap - btn_sz;
-            draw_title(left_end_x + 6.0f, x_up - 6.0f - (left_end_x + 6.0f));
+            draw_title(x_title, x_up - 6.0f - x_title);
             auto btn = [&](float x, const char* label, bool disabled) {
                 ImGui::SetCursorPos(ImVec2(x, pad_y));
                 if (disabled) ImGui::BeginDisabled();
@@ -692,7 +696,7 @@ static void build_effect_stack(UIState& st, Layer* l, CompositionCommandQueue& q
             if (btn(x_up, tr("effect.up"), (i == 0))) { CompositionCommand c; c.type = CompositionCommand::Type::MoveLayerEffect; c.layer = l->id; c.effect_instance = fx.instance_id; c.effect_dir = -1; queue.push(c); }
         } else {
             // 双行：第 1 行折叠+复选框+标题；第 2 行 ↑ ↓ ×（靠 BeginChild 边界硬裁）
-            draw_title(left_end_x + 6.0f, inner_max_x - (left_end_x + 6.0f));
+            draw_title(x_title, inner_max_x - x_title);
             const float y2 = pad_y + btn_sz + gap;
             const float rb = inner_max_x - right_w;
             const float bx = rb > pad_x ? rb : pad_x;

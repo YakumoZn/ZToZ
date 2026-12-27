@@ -5,6 +5,7 @@
 #include <nlohmann/json.hpp>
 #include <thread>
 #include <vector>
+#include <utility>
 #include <cstdio>
 
 #pragma comment(lib, "winhttp.lib")
@@ -30,15 +31,66 @@ bool is_newer_version(const std::string& remote, const std::string& local) {
     return rpat > lpat;
 }
 
-// WinHTTP HTTPS GET：走系统代理/PAC、超时 10s；非 200 时把状态码/原因写入 out_error
-static bool http_get(const std::wstring& url, std::string& out_body, std::string& out_error) {
-    HINTERNET session = WinHttpOpen(L"ZToZ", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+struct HttpHandle {
+    HINTERNET h = nullptr;
+    explicit HttpHandle(HINTERNET v = nullptr) : h(v) {}
+    ~HttpHandle() { if (h) WinHttpCloseHandle(h); }
+    HttpHandle(const HttpHandle&) = delete;
+    HttpHandle& operator=(const HttpHandle&) = delete;
+};
+
+static HINTERNET open_http_session(const wchar_t* ua) {
+    HINTERNET session = WinHttpOpen(ua, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                     WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (session) return session;
+    const DWORD auto_err = GetLastError();
+    std::printf("[update] WinHttpOpen(AUTOMATIC_PROXY) failed err=%lu; trying IE proxy config\n",
+                (unsigned long)auto_err);
+    WINHTTP_CURRENT_USER_IE_PROXY_CONFIG ie{};
+    if (WinHttpGetIEProxyConfigForCurrentUser(&ie)) {
+        if (ie.lpszProxy) {
+            std::printf("[update] WinHttpOpen fallback: IE static proxy\n");
+            session = WinHttpOpen(ua, WINHTTP_ACCESS_TYPE_NAMED_PROXY,
+                                  ie.lpszProxy, ie.lpszProxyBypass, 0);
+        }
+        if (ie.lpszProxy) GlobalFree(ie.lpszProxy);
+        if (ie.lpszProxyBypass) GlobalFree(ie.lpszProxyBypass);
+        if (ie.lpszAutoConfigUrl) GlobalFree(ie.lpszAutoConfigUrl);
+    } else {
+        std::printf("[update] WinHttpGetIEProxyConfigForCurrentUser failed err=%lu\n",
+                    (unsigned long)GetLastError());
+    }
     if (!session) {
-        session = WinHttpOpen(L"ZToZ", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+        std::printf("[update] WinHttpOpen fallback: DEFAULT_PROXY\n");
+        session = WinHttpOpen(ua, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                               WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     }
-    if (!session) { out_error = "WinHttpOpen failed"; return false; }
+    return session;
+}
+
+static void configure_http_session(HINTERNET session) {
+    WinHttpSetTimeouts(session, 15000, 15000, 30000, 60000);
+    DWORD redirect = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+    WinHttpSetOption(session, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof(redirect));
+    DWORD protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+#ifdef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3
+    protocols |= WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+#endif
+    if (!WinHttpSetOption(session, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols, sizeof(protocols))) {
+        DWORD tls12 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+        WinHttpSetOption(session, WINHTTP_OPTION_SECURE_PROTOCOLS, &tls12, sizeof(tls12));
+    }
+}
+
+// WinHTTP HTTPS GET：AUTOMATIC_PROXY + IE 代理回退、重定向、TLS1.2+、详细错误码
+static bool http_get(const std::wstring& url, std::string& out_body, std::string& out_error) {
+    HttpHandle session(open_http_session(L"ZToZ/0.4.4"));
+    if (!session.h) {
+        out_error = "WinHttpOpen failed err=" + std::to_string((unsigned long)GetLastError());
+        std::printf("[update] %s\n", out_error.c_str());
+        return false;
+    }
+    configure_http_session(session.h);
 
     URL_COMPONENTS uc{};
     uc.dwStructSize = sizeof(uc);
@@ -47,62 +99,72 @@ static bool http_get(const std::wstring& url, std::string& out_body, std::string
     uc.lpszUrlPath = path; uc.dwUrlPathLength = 2048;
     uc.lpszExtraInfo = extra; uc.dwExtraInfoLength = 2048;
 
-    bool ok = false;
     if (!WinHttpCrackUrl(url.c_str(), 0, 0, &uc)) {
         out_error = "URL parse failed";
-    } else {
-        // 拼合 lpszUrlPath 与 lpszExtraInfo（?per_page=20 等查询参数），避免被截断丢弃
-        std::wstring full_path(path);
-        if (extra[0]) full_path += extra;
-
-        DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
-        HINTERNET conn = WinHttpConnect(session, host, uc.nPort, 0);
-        if (!conn) {
-            out_error = "connect failed";
-        } else {
-            HINTERNET req = WinHttpOpenRequest(conn, L"GET", full_path.c_str(), nullptr,
-                                               WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
-            if (!req) {
-                out_error = "open request failed";
-            } else {
-                std::string ver_str(kAppVersion);
-                std::wstring ua = L"User-Agent: ZToZ/" + std::wstring(ver_str.begin(), ver_str.end()) + L"\r\n";
-                WinHttpAddRequestHeaders(req, ua.c_str(), (DWORD)ua.size(),
-                                         WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
-                WinHttpAddRequestHeaders(req, L"Accept: application/vnd.github+json\r\n", (DWORD)-1,
-                                         WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
-
-                DWORD t = 10000;
-                WinHttpSetTimeouts(req, t, t, t, t);
-                if (WinHttpSendRequest(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0)
-                    && WinHttpReceiveResponse(req, nullptr)) {
-                    DWORD status = 0, sz = sizeof(status);
-                    WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                                        WINHTTP_HEADER_NAME_BY_INDEX, &status, &sz, WINHTTP_NO_HEADER_INDEX);
-                    if (status == 200) {
-                        std::string body;
-                        DWORD avail = 0;
-                        while (WinHttpQueryDataAvailable(req, &avail) && avail > 0) {
-                            std::vector<char> buf(avail);
-                            DWORD read = 0;
-                            if (!WinHttpReadData(req, buf.data(), avail, &read) || read == 0) break;
-                            body.append(buf.data(), read);
-                        }
-                        out_body = body;
-                        ok = true;
-                    } else {
-                        out_error = "HTTP " + std::to_string(status);
-                    }
-                } else {
-                    out_error = "request failed (timeout/network)";
-                }
-                WinHttpCloseHandle(req);
-            }
-            WinHttpCloseHandle(conn);
-        }
+        std::printf("[update] %s\n", out_error.c_str());
+        return false;
     }
-    WinHttpCloseHandle(session);
-    return ok;
+    // 拼合 lpszUrlPath 与 lpszExtraInfo（?per_page=20 等查询参数），避免被截断丢弃
+    std::wstring full_path(path);
+    if (extra[0]) full_path += extra;
+
+    DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
+    HttpHandle conn(WinHttpConnect(session.h, host, uc.nPort, 0));
+    if (!conn.h) {
+        out_error = "WinHttpConnect failed err=" + std::to_string((unsigned long)GetLastError());
+        std::printf("[update] %s\n", out_error.c_str());
+        return false;
+    }
+    HttpHandle req(WinHttpOpenRequest(conn.h, L"GET", full_path.c_str(), nullptr,
+                                      WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags));
+    if (!req.h) {
+        out_error = "WinHttpOpenRequest failed err=" + std::to_string((unsigned long)GetLastError());
+        std::printf("[update] %s\n", out_error.c_str());
+        return false;
+    }
+    WinHttpAddRequestHeaders(req.h, L"Accept: application/vnd.github+json\r\n", (DWORD)-1,
+                             WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
+    if (!WinHttpSendRequest(req.h, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+        !WinHttpReceiveResponse(req.h, nullptr)) {
+        out_error = "WinHttpSend/Receive failed err=" + std::to_string((unsigned long)GetLastError());
+        std::printf("[update] %s\n", out_error.c_str());
+        return false;
+    }
+
+    DWORD status = 0, sz = sizeof(status);
+    if (!WinHttpQueryHeaders(req.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                             WINHTTP_HEADER_NAME_BY_INDEX, &status, &sz, WINHTTP_NO_HEADER_INDEX)) {
+        out_error = "WinHttpQueryHeaders(status) failed err=" + std::to_string((unsigned long)GetLastError());
+        std::printf("[update] %s\n", out_error.c_str());
+        return false;
+    }
+    std::printf("[update] http status=%lu\n", (unsigned long)status);
+    if (status != 200) {
+        out_error = "HTTP " + std::to_string((unsigned long)status);
+        std::printf("[update] %s\n", out_error.c_str());
+        return false;
+    }
+
+    std::string body;
+    for (;;) {
+        DWORD avail = 0;
+        if (!WinHttpQueryDataAvailable(req.h, &avail)) {
+            out_error = "WinHttpQueryDataAvailable failed err=" + std::to_string((unsigned long)GetLastError());
+            std::printf("[update] %s\n", out_error.c_str());
+            return false;
+        }
+        if (avail == 0) break;
+        std::vector<char> buf(avail);
+        DWORD read = 0;
+        if (!WinHttpReadData(req.h, buf.data(), avail, &read) || read == 0) {
+            out_error = "WinHttpReadData failed err=" + std::to_string((unsigned long)GetLastError());
+            std::printf("[update] %s\n", out_error.c_str());
+            return false;
+        }
+        body.append(buf.data(), read);
+    }
+    out_body = std::move(body);
+    return true;
 }
 
 void check_for_updates_async(std::shared_ptr<UpdateInfo> result,
@@ -124,6 +186,7 @@ void check_for_updates_async(std::shared_ptr<UpdateInfo> result,
         std::string url = "https://api.github.com/repos/" + std::string(kGithubRepo) + "/releases?per_page=20";
         std::wstring wurl(url.begin(), url.end());
 
+        std::printf("[update] check start repo=%s\n", kGithubRepo);
         std::string body, err;
         if (!http_get(wurl, body, err)) {
             std::lock_guard<std::mutex> lk(result->mtx);
@@ -136,6 +199,7 @@ void check_for_updates_async(std::shared_ptr<UpdateInfo> result,
         json j;
         try { j = json::parse(body); }
         catch (...) {
+            std::printf("[update] invalid JSON response\n");
             std::lock_guard<std::mutex> lk(result->mtx);
             result->checked = true;
             result->checking = false;
@@ -144,6 +208,7 @@ void check_for_updates_async(std::shared_ptr<UpdateInfo> result,
         }
 
         if (!j.is_array()) {
+            std::printf("[update] unexpected JSON response\n");
             std::lock_guard<std::mutex> lk(result->mtx);
             result->checked = true;
             result->checking = false;

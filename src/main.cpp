@@ -95,7 +95,71 @@ static bool is_media_ext(const std::wstring& ext) {
            ext == L"ogg" || ext == L"m4a";
 }
 
+struct MonitorHitTest {
+    const RECT* rect = nullptr;
+    bool hit = false;
+};
+
+static BOOL CALLBACK monitor_work_area_proc(HMONITOR mon, HDC, LPRECT, LPARAM lp) {
+    auto* test = reinterpret_cast<MonitorHitTest*>(lp);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!test || !test->rect || !GetMonitorInfoW(mon, &mi)) return TRUE;
+    RECT inter{};
+    if (IntersectRect(&inter, test->rect, &mi.rcWork) &&
+        inter.right > inter.left && inter.bottom > inter.top) {
+        test->hit = true;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static bool rect_intersects_work_area(const RECT& r) {
+    MonitorHitTest test{ &r, false };
+    EnumDisplayMonitors(nullptr, nullptr, monitor_work_area_proc, reinterpret_cast<LPARAM>(&test));
+    return test.hit;
+}
+
+// 窗口被 DPI/最小化/显示器移除/异常坐标弄到屏外时，拉回主显示器工作区。
+static void ensure_window_on_screen(HWND h) {
+    if (!h || !IsWindow(h) || IsIconic(h)) return;
+    RECT wr{};
+    if (!GetWindowRect(h, &wr)) return;
+    if (rect_intersects_work_area(wr)) return;
+
+    HMONITOR primary = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(primary, &mi)) return;
+    const int work_w = mi.rcWork.right - mi.rcWork.left;
+    const int work_h = mi.rcWork.bottom - mi.rcWork.top;
+    int w = wr.right - wr.left;
+    int hgt = wr.bottom - wr.top;
+    if (w <= 0 || w > work_w) w = work_w;
+    if (hgt <= 0 || hgt > work_h) hgt = work_h;
+    const int x = mi.rcWork.left + (work_w - w) / 2;
+    const int y = mi.rcWork.top + (work_h - hgt) / 2;
+    SetWindowPos(h, nullptr, x, y, w, hgt, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+}
+
+static void restore_main_window(HWND h) {
+    if (!h || !IsWindow(h)) return;
+    if (IsIconic(h)) ShowWindow(h, SW_RESTORE);
+    if (!IsWindowVisible(h)) ShowWindow(h, SW_SHOW);
+    ensure_window_on_screen(h);
+    SetWindowPos(h, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    SetForegroundWindow(h);
+    SetActiveWindow(h);
+}
+
 static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    // 先于 ImGui/托盘处理激活/系统恢复：确保任务栏/Alt+Tab 恢复后有可见落点。
+    if (m == WM_ACTIVATE && LOWORD(w) != WA_INACTIVE) ensure_window_on_screen(h);
+    if (m == WM_SYSCOMMAND && (w & 0xFFF0) == SC_RESTORE) {
+        LRESULT r = DefWindowProcW(h, m, w, l);
+        ensure_window_on_screen(h);
+        return r;
+    }
     if (z2z::ui_handle_message(h, m, w, l)) return 0;
     if (g_tray.handle_message(h, m, w, l)) return 0;   // 托盘消息（含 TaskbarCreated 重建）
     if (m == WM_DROPFILES) {
@@ -126,6 +190,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                          suggested->right - suggested->left,
                          suggested->bottom - suggested->top,
                          SWP_NOZORDER | SWP_NOACTIVATE);
+            ensure_window_on_screen(h);
         }
         return 0;
     }
@@ -339,6 +404,7 @@ int main() {
 
     SetConsoleOutputCP(CP_UTF8);
     SetConsoleCP(CP_UTF8);
+    diag_init_capture(exe_dir());
 
     // Per-Monitor V2 DPI 感知；API 不可用或已被外部设置时回退到系统 DPI 感知
     if (!SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))
@@ -362,7 +428,9 @@ int main() {
     IDXGISwapChain* swap = nullptr; ID3D11RenderTargetView* rtv = nullptr;
     ID3D11Texture2D* back_tex = nullptr;
     if (!create_window_device(hwnd, WIN_W, WIN_H, dev, ctx, swap, rtv, back_tex)) {
-        std::puts("device init failed"); return 1;
+        std::puts("device init failed");
+        diag_shutdown_capture();
+        return 1;
     }
     g_dev = dev; g_ctx = ctx; g_swap = swap; g_rtv = rtv; g_back_tex = back_tex;
     DragAcceptFiles(hwnd, TRUE);
@@ -370,6 +438,7 @@ int main() {
     // 加载设置（失败则用默认值）；recording_dir 为空时由 recordings_dir() 取默认
     AppSettings settings;
     load_settings(settings, settings_path().c_str());
+    diag_set_redact_secret(settings.rtmp_key);
     i18n_load(settings.language);
     recover_unfinalized_fmp4();   // 修复崩溃遗留的未封口 fMP4
     register_builtin_effects();   // 显式注册内置效果（幂等）
@@ -384,12 +453,14 @@ int main() {
     g_hotkeys.register_hotkey("core.stream.toggle", "hotkey.cat_stream", "hotkey.stream", MOD_CONTROL | MOD_ALT, 'L', (int)HotkeyAction::ToggleStream);
     g_hotkeys.register_hotkey("core.replay.save", "hotkey.cat_record", "hotkey.save_replay", MOD_CONTROL | MOD_ALT, 'B', (int)HotkeyAction::SaveReplay);
     g_hotkeys.apply(settings);
-    g_tray.init(hwnd);
-    g_tray.on_show_window = [hwnd]() { ShowWindow(hwnd, SW_RESTORE); SetForegroundWindow(hwnd); };
+    g_tray.on_show_window = [hwnd]() { restore_main_window(hwnd); };
     g_tray.on_quit = [hwnd]() { g_running = false; PostMessageW(hwnd, WM_QUIT, 0, 0); };
 
     Compositor comp;
-    if (!comp.init(dev)) return 2;
+    if (!comp.init(dev)) {
+        diag_shutdown_capture();
+        return 2;
+    }
     ui_init(hwnd, dev, ctx);
     diag_log("env", "ZToZ %s | Windows %s | GPU %s",
              kAppVersion, diag_windows_version().c_str(), diag_gpu_name(dev).c_str());
@@ -434,6 +505,7 @@ int main() {
     g_tray.on_toggle_stream = [&]() { g_pending_action = (int)HotkeyAction::ToggleStream; };
     g_tray.query_recording = [&]() { return recorder.recording(); };
     g_tray.query_streaming = [&]() { return streamer.streaming(); };
+    g_tray.init(hwnd);
 
     // 源注册
     SourceRegistry sources;
@@ -827,5 +899,6 @@ int main() {
     timeEndPeriod(1);
     MFShutdown();
     CoUninitialize();
+    diag_shutdown_capture();
     return 0;
 }

@@ -42,51 +42,180 @@ static void set_state(int status, long long dl, long long tot, const std::string
     g_state.status = status; g_state.downloaded = dl; g_state.total = tot; g_state.error = err;
 }
 
-// WinHTTP 下载到 out_path（AUTOMATIC_PROXY 兼容系统代理/PAC），返回字节数或 -1
-static long long http_download(const std::wstring& url, const std::wstring& out_path) {
-    HINTERNET session = WinHttpOpen(L"ZToZ/0.3.1", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+struct HttpHandle {
+    HINTERNET h = nullptr;
+    explicit HttpHandle(HINTERNET v = nullptr) : h(v) {}
+    ~HttpHandle() { if (h) WinHttpCloseHandle(h); }
+    HttpHandle(const HttpHandle&) = delete;
+    HttpHandle& operator=(const HttpHandle&) = delete;
+};
+struct WinFileHandle {
+    HANDLE h = INVALID_HANDLE_VALUE;
+    void close() { if (h != INVALID_HANDLE_VALUE) { CloseHandle(h); h = INVALID_HANDLE_VALUE; } }
+    ~WinFileHandle() { close(); }
+};
+
+static HINTERNET open_http_session(const wchar_t* ua) {
+    HINTERNET session = WinHttpOpen(ua, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                     WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!session) return -1;
-    wchar_t host[256] = {}, path[1024] = {};
+    if (session) return session;
+    DWORD auto_err = GetLastError();
+    std::printf("[ffmpeg] WinHttpOpen(AUTOMATIC_PROXY) failed err=%lu; trying IE proxy config\n",
+                (unsigned long)auto_err);
+
+    WINHTTP_CURRENT_USER_IE_PROXY_CONFIG ie{};
+    if (WinHttpGetIEProxyConfigForCurrentUser(&ie)) {
+        if (ie.lpszProxy) {
+            std::printf("[ffmpeg] WinHttpOpen fallback: IE static proxy\n");
+            session = WinHttpOpen(ua, WINHTTP_ACCESS_TYPE_NAMED_PROXY,
+                                  ie.lpszProxy, ie.lpszProxyBypass, 0);
+        }
+        if (ie.lpszProxy) GlobalFree(ie.lpszProxy);
+        if (ie.lpszProxyBypass) GlobalFree(ie.lpszProxyBypass);
+        if (ie.lpszAutoConfigUrl) GlobalFree(ie.lpszAutoConfigUrl);
+    } else {
+        std::printf("[ffmpeg] WinHttpGetIEProxyConfigForCurrentUser failed err=%lu\n",
+                    (unsigned long)GetLastError());
+    }
+    if (!session) {
+        std::printf("[ffmpeg] WinHttpOpen fallback: DEFAULT_PROXY\n");
+        session = WinHttpOpen(ua, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                              WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    }
+    return session;
+}
+
+static void configure_http_session(HINTERNET session) {
+    WinHttpSetTimeouts(session, 15000, 15000, 30000, 60000);
+    DWORD redirect = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+    WinHttpSetOption(session, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof(redirect));
+    DWORD protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+#ifdef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3
+    protocols |= WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+#endif
+    if (!WinHttpSetOption(session, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols, sizeof(protocols))) {
+        DWORD tls12 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+        WinHttpSetOption(session, WINHTTP_OPTION_SECURE_PROTOCOLS, &tls12, sizeof(tls12));
+    }
+}
+
+// WinHTTP 下载到 out_path（AUTOMATIC_PROXY + IE 代理回退，返回字节数或 -1）
+static long long http_download(const std::wstring& url, const std::wstring& out_path, std::string& out_error) {
+    const std::string url_u8 = utf8_from_wide(url);
+    std::printf("[ffmpeg] download start url=%s\n", url_u8.c_str());
+    HttpHandle session(open_http_session(L"ZToZ/0.4.4"));
+    if (!session.h) {
+        out_error = "WinHttpOpen failed err=" + std::to_string((unsigned long)GetLastError());
+        std::printf("[ffmpeg] %s\n", out_error.c_str());
+        return -1;
+    }
+    configure_http_session(session.h);
+
+    wchar_t host[256] = {}, path[1024] = {}, extra[1024] = {};
     URL_COMPONENTS uc{}; uc.dwStructSize = sizeof(uc);
     uc.lpszHostName = host; uc.dwHostNameLength = 256;
     uc.lpszUrlPath = path; uc.dwUrlPathLength = 1024;
-    if (!WinHttpCrackUrl(url.c_str(), 0, 0, &uc)) { WinHttpCloseHandle(session); return -1; }
-    HINTERNET conn = WinHttpConnect(session, host, uc.nPort, 0);
-    HINTERNET req = conn ? WinHttpOpenRequest(conn, L"GET", path, nullptr, WINHTTP_NO_REFERER,
-                                              WINHTTP_DEFAULT_ACCEPT_TYPES, 0) : nullptr;
-    if (!req) { if (conn) WinHttpCloseHandle(conn); WinHttpCloseHandle(session); return -1; }
-    if (!WinHttpSendRequest(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
-        !WinHttpReceiveResponse(req, nullptr)) {
-        WinHttpCloseHandle(req); WinHttpCloseHandle(conn); WinHttpCloseHandle(session); return -1;
+    uc.lpszExtraInfo = extra; uc.dwExtraInfoLength = 1024;
+    if (!WinHttpCrackUrl(url.c_str(), 0, 0, &uc)) {
+        out_error = "URL parse failed";
+        std::printf("[ffmpeg] %s url=%s\n", out_error.c_str(), url_u8.c_str());
+        return -1;
     }
-    // 总字节
-    long long total = -1;
-    DWORD sz = sizeof(total);
-    WinHttpQueryHeaders(req, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
-                        WINHTTP_HEADER_NAME_BY_INDEX, &total, &sz, WINHTTP_NO_HEADER_INDEX);
+    std::wstring full_path(path);
+    if (extra[0]) full_path += extra;
+    DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
+    HttpHandle conn(WinHttpConnect(session.h, host, uc.nPort, 0));
+    if (!conn.h) {
+        out_error = "WinHttpConnect failed err=" + std::to_string((unsigned long)GetLastError());
+        std::printf("[ffmpeg] %s\n", out_error.c_str());
+        return -1;
+    }
+    HttpHandle req(WinHttpOpenRequest(conn.h, L"GET", full_path.c_str(), nullptr, WINHTTP_NO_REFERER,
+                                      WINHTTP_DEFAULT_ACCEPT_TYPES, flags));
+    if (!req.h) {
+        out_error = "WinHttpOpenRequest failed err=" + std::to_string((unsigned long)GetLastError());
+        std::printf("[ffmpeg] %s\n", out_error.c_str());
+        return -1;
+    }
+    if (!WinHttpSendRequest(req.h, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+        !WinHttpReceiveResponse(req.h, nullptr)) {
+        out_error = "WinHttpSend/Receive failed err=" + std::to_string((unsigned long)GetLastError());
+        std::printf("[ffmpeg] %s\n", out_error.c_str());
+        return -1;
+    }
 
-    HANDLE f = CreateFileW(out_path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (f == INVALID_HANDLE_VALUE) {
-        WinHttpCloseHandle(req); WinHttpCloseHandle(conn); WinHttpCloseHandle(session); return -1;
+    DWORD status = 0, status_sz = sizeof(status);
+    if (!WinHttpQueryHeaders(req.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                             WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_sz, WINHTTP_NO_HEADER_INDEX)) {
+        out_error = "WinHttpQueryHeaders(status) failed err=" + std::to_string((unsigned long)GetLastError());
+        std::printf("[ffmpeg] %s\n", out_error.c_str());
+        return -1;
+    }
+    std::printf("[ffmpeg] http status=%lu redirect=always\n", (unsigned long)status);
+    if (status != 200) {
+        out_error = "HTTP " + std::to_string((unsigned long)status);
+        std::printf("[ffmpeg] %s\n", out_error.c_str());
+        return -1;
+    }
+
+    DWORD total = 0, total_sz = sizeof(total);
+    if (WinHttpQueryHeaders(req.h, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+                            WINHTTP_HEADER_NAME_BY_INDEX, &total, &total_sz, WINHTTP_NO_HEADER_INDEX)) {
+        set_state(1, 0, (long long)total, "");
+    }
+
+    WinFileHandle file;
+    file.h = CreateFileW(out_path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file.h == INVALID_HANDLE_VALUE) {
+        out_error = "open output failed err=" + std::to_string((unsigned long)GetLastError());
+        std::printf("[ffmpeg] %s\n", out_error.c_str());
+        return -1;
     }
     long long got = 0;
     char buf[64 * 1024];
+    bool failed = false;
     while (!g_cancel) {
         DWORD avail = 0;
-        if (!WinHttpQueryDataAvailable(req, &avail)) break;
+        if (!WinHttpQueryDataAvailable(req.h, &avail)) {
+            out_error = "WinHttpQueryDataAvailable failed err=" + std::to_string((unsigned long)GetLastError());
+            failed = true;
+            break;
+        }
         if (avail == 0) break;
         DWORD to_read = avail < sizeof(buf) ? avail : (DWORD)sizeof(buf);
         DWORD read = 0;
-        if (!WinHttpReadData(req, buf, to_read, &read) || read == 0) break;
+        if (!WinHttpReadData(req.h, buf, to_read, &read) || read == 0) {
+            out_error = "WinHttpReadData failed err=" + std::to_string((unsigned long)GetLastError());
+            failed = true;
+            break;
+        }
         DWORD written = 0;
-        WriteFile(f, buf, read, &written, nullptr);
-        got += written;
-        set_state(1, got, total, "");
+        if (!WriteFile(file.h, buf, read, &written, nullptr) || written != read) {
+            out_error = "WriteFile failed err=" + std::to_string((unsigned long)GetLastError());
+            failed = true;
+            break;
+        }
+        got += (long long)written;
+        set_state(1, got, (long long)total, "");
     }
-    CloseHandle(f);
-    WinHttpCloseHandle(req); WinHttpCloseHandle(conn); WinHttpCloseHandle(session);
-    if (g_cancel) { DeleteFileW(out_path.c_str()); set_state(5, got, total, ""); return -1; }
+    file.close();
+    if (g_cancel) {
+        DeleteFileW(out_path.c_str());
+        set_state(5, got, (long long)total, "");
+        std::printf("[ffmpeg] download cancelled\n");
+        return -1;
+    }
+    if (!failed && total > 0 && got != (long long)total) {
+        out_error = "incomplete download got=" + std::to_string(got) +
+                    " expected=" + std::to_string((unsigned long)total);
+        failed = true;
+    }
+    if (failed) {
+        DeleteFileW(out_path.c_str());
+        std::printf("[ffmpeg] %s\n", out_error.c_str());
+        return -1;
+    }
+    std::printf("[ffmpeg] download complete bytes=%lld\n", got);
     return got;
 }
 
@@ -116,38 +245,74 @@ static void install_loop() {
     CreateDirectoryW(dir.c_str(), nullptr);
     CreateDirectoryW(tmp.c_str(), nullptr);
 
+    auto cleanup = [&]() {
+        DeleteFileW(zip.c_str());
+        std::wstring rd = L"cmd.exe /c rmdir /s /q \"" + tmp + L"\"";
+        STARTUPINFOW si2{}; si2.cb = sizeof(si2);
+        PROCESS_INFORMATION pi2{};
+        if (CreateProcessW(nullptr, &rd[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si2, &pi2)) {
+            WaitForSingleObject(pi2.hProcess, INFINITE);
+            CloseHandle(pi2.hProcess); CloseHandle(pi2.hThread);
+        }
+    };
+
     set_state(1, 0, -1, "");
-    long long got = http_download(kFfmpegUrl, zip);
+    std::string err;
+    long long got = http_download(kFfmpegUrl, zip, err);
     if (g_cancel) { g_running = false; return; }
-    if (got < 0) { set_state(4, 0, -1, "download failed"); g_running = false; return; }
+    if (got < 0) {
+        const std::string detail = err.empty() ? "download failed" : err;
+        set_state(4, 0, -1, detail);
+        std::printf("[ffmpeg] download failed: %s\n", detail.c_str());
+        cleanup();
+        g_running = false;
+        return;
+    }
 
     set_state(2, got, got, "");
     // tar.exe -xf 解压
+    std::printf("[ffmpeg] extract start\n");
     std::wstring cmd = L"tar.exe -xf \"" + zip + L"\" -C \"" + tmp + L"\"";
     STARTUPINFOW si{}; si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
-    if (CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-        WaitForSingleObject(pi.hProcess, INFINITE);
-        CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    if (!CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        const std::string detail = "extract start failed err=" + std::to_string((unsigned long)GetLastError());
+        set_state(4, got, got, detail);
+        std::printf("[ffmpeg] %s\n", detail.c_str());
+        cleanup();
+        g_running = false;
+        return;
     }
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD ec = 0;
+    GetExitCodeProcess(pi.hProcess, &ec);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    std::printf("[ffmpeg] extract tar exit=%lu\n", (unsigned long)ec);
+    if (ec != 0) {
+        const std::string detail = "extract failed tar exit=" + std::to_string((unsigned long)ec);
+        set_state(4, got, got, detail);
+        std::printf("[ffmpeg] %s\n", detail.c_str());
+        cleanup();
+        g_running = false;
+        return;
+    }
+
     std::wstring found = find_ffmpeg_exe_recursive(tmp);
     if (!found.empty()) {
         std::wstring dest = dir + L"\\ffmpeg.exe";
-        MoveFileExW(found.c_str(), dest.c_str(), MOVEFILE_REPLACE_EXISTING);
-        set_state(3, got, got, "");
+        if (MoveFileExW(found.c_str(), dest.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            set_state(3, got, got, "");
+            std::printf("[ffmpeg] install complete\n");
+        } else {
+            const std::string detail = "move ffmpeg.exe failed err=" + std::to_string((unsigned long)GetLastError());
+            set_state(4, got, got, detail);
+            std::printf("[ffmpeg] %s\n", detail.c_str());
+        }
     } else {
         set_state(4, got, got, "ffmpeg.exe not found in archive");
+        std::printf("[ffmpeg] ffmpeg.exe not found in archive\n");
     }
-    // 清理
-    DeleteFileW(zip.c_str());
-    // 删 tmp 树（简单递归）
-    std::wstring rd = L"cmd.exe /c rmdir /s /q \"" + tmp + L"\"";
-    STARTUPINFOW si2{}; si2.cb = sizeof(si2);
-    PROCESS_INFORMATION pi2{};
-    if (CreateProcessW(nullptr, &rd[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si2, &pi2)) {
-        WaitForSingleObject(pi2.hProcess, INFINITE);
-        CloseHandle(pi2.hProcess); CloseHandle(pi2.hThread);
-    }
+    cleanup();
     g_running = false;
 }
 

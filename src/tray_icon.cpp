@@ -9,6 +9,13 @@ namespace z2z {
 namespace {
 const UINT kTrayMsg = WM_APP + 101;
 enum { CmdShow = 1, CmdRecord = 2, CmdStream = 3, CmdQuit = 4 };
+
+void fallback_show_window(HWND hwnd) {
+    if (!hwnd) return;
+    if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+    else ShowWindow(hwnd, SW_SHOW);
+    SetForegroundWindow(hwnd);
+}
 }
 
 bool TrayIcon::init(HWND hwnd) {
@@ -64,6 +71,7 @@ LRESULT TrayIcon::handle_message(HWND hwnd, UINT msg, WPARAM, LPARAM lp) {
     const UINT m = LOWORD(lp);
     if (m == WM_LBUTTONUP || m == WM_LBUTTONDBLCLK) {
         if (on_show_window) on_show_window();
+        else fallback_show_window(hwnd_);
     } else if (m == WM_RBUTTONUP || m == WM_CONTEXTMENU) {
         show_menu();
     }
@@ -89,7 +97,7 @@ void TrayIcon::show_menu() {
     DestroyMenu(menu);
 
     switch (cmd) {
-    case CmdShow:   if (on_show_window) on_show_window(); break;
+    case CmdShow:   if (on_show_window) on_show_window(); else fallback_show_window(hwnd_); break;
     case CmdRecord: if (on_toggle_record) on_toggle_record(); break;
     case CmdStream: if (on_toggle_stream) on_toggle_stream(); break;
     case CmdQuit:   if (on_quit) on_quit(); break;

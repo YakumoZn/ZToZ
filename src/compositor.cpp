@@ -6,6 +6,7 @@
 #include "window_capture.h"
 #include "game_capture.h"
 #include "mouse_highlight.h"
+#include "capture.h"
 #include "texture.h"
 #include <d3dcompiler.h>
 #include <algorithm>
@@ -54,10 +55,13 @@ static VisualParams make_visual_params(const std::shared_ptr<Layer>& l, bool y_f
     p.opacity = l->opacity < 0.0f ? 0.0f : (l->opacity > 1.0f ? 1.0f : l->opacity);
     float cl, cr, ct, cb; l->crop_normalized(cl, cr, ct, cb);
     p.crop_left = cl; p.crop_right = cr; p.crop_top = ct; p.crop_bottom = cb;
+    const bool is_dxgi_desktop = l->source && dynamic_cast<DxgiCaptureSource*>(l->source.get()) != nullptr;
     p.force_opaque = (l->is_window && !l->window_props.allow_transparency) ||
-                     (l->is_game && !l->game_props.allow_transparency);
-    // 源 Alpha 格式：image/text/solid/browser/media/comp 均已预乘；window/game 为直通（force_opaque）
-    p.source_premultiplied = !(l->is_window || l->is_game);
+                     (l->is_game && !l->game_props.allow_transparency) ||
+                     is_dxgi_desktop;
+    // 源 Alpha 格式：image/text/solid/browser/media/comp 均已预乘；window/game/DXGI 桌面为直通。
+    // DXGI Desktop Duplication 的 BGRA alpha 可能为 0/未定义，必须强制不透明，否则模糊/后处理会整层透明。
+    p.source_premultiplied = !(l->is_window || l->is_game || is_dxgi_desktop);
     // 遍历效果栈，委托各 handler 写入视觉参数（apply_visual）
     for (auto& fx : l->effects) {
         if (!fx.enabled) continue;
@@ -751,7 +755,12 @@ void Compositor::post_fullscreen_pass(ID3D11DeviceContext* ctx, ID3D11RenderTarg
     cb.World = XMMatrixIdentity();
     cb.c0 = c0; cb.c1 = c1; cb.c2 = c2; cb.c3 = c3;
     ctx->UpdateSubresource(post_cb_, 0, nullptr, &cb, 0, 0);
+    // 先解除上一趟仍在槽位上的 SRV，再绑定新 RTV：避免 D3D11 因 RTV/SRV 冲突静默置空源纹理。
+    ID3D11ShaderResourceView* null_srvs[2] = { nullptr, nullptr };
+    ctx->PSSetShaderResources(0, 2, null_srvs);
     ctx->OMSetRenderTargets(1, &rtv, nullptr);
+    ctx->OMSetDepthStencilState(depth_, 0);
+    ctx->RSSetState(raster_);
     ctx->VSSetShader(post_vs_full_, nullptr, 0);
     ctx->PSSetShader(ps, nullptr, 0);
     ctx->VSSetConstantBuffers(0, 1, &post_cb_);
@@ -801,22 +810,49 @@ bool Compositor::draw_layer_posted(ID3D11DeviceContext* ctx, ID3D11RenderTargetV
 
     UINT stride = sizeof(Vertex), off = 0;
 
-    // 1) 渲染图层到 post_[0]（预乘混合，留白平移不改变图层逻辑位置/锚点/宽高）
-    const XMMATRIX ortho2 = XMMatrixOrthographicOffCenterLH(0.0f, (float)rw, (float)rh, 0.0f, 0.0f, 1.0f);
-    const XMMATRIX shift = XMMatrixTranslation((float)pad - minx, (float)pad - miny, 0.0f);
-    const XMMATRIX world2 = XMMatrixMultiply(world, shift);
-    D3D11_VIEWPORT vp2{ 0.0f, 0.0f, (float)rw, (float)rh, 0.0f, 1.0f };
-    ctx->RSSetViewports(1, &vp2);
+    // 后处理 RT 创建失败时不能让图层静默消失：退回单 Pass 直接绘制（仍受效果链支持）。
+    if (!post_[0].tex || !post_[0].rtv || !post_[0].srv ||
+        !post_[1].tex || !post_[1].rtv || !post_[1].srv ||
+        (p.shadow_enabled && (!post_[2].tex || !post_[2].rtv || !post_[2].srv))) {
+        D3D11_VIEWPORT vpFull{ 0.0f, 0.0f, width, height, 0.0f, 1.0f };
+        ID3D11ShaderResourceView* null_srvs[2] = { nullptr, nullptr };
+        ctx->PSSetShaderResources(0, 2, null_srvs);
+        ctx->OMSetRenderTargets(1, &rtv, nullptr);
+        ctx->RSSetViewports(1, &vpFull);
+        ctx->OMSetBlendState(blend_, nullptr, 0xFFFFFFFF);
+        ctx->OMSetDepthStencilState(depth_, 0);
+        ctx->RSSetState(raster_);
+        effect_.bind(ctx);
+        effect_.apply(ctx, viewProj, world, srv, p);
+        ctx->IASetVertexBuffers(0, 1, is_2d ? &vb2d_ : &vb3d_, &stride, &off);
+        ctx->IASetIndexBuffer(ib_, DXGI_FORMAT_R16_UINT, 0);
+        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx->DrawIndexed(6, 0, 0);
+        return true;
+    }
+
+    // 1) 渲染图层到 post_[0]：保持原始 2D/3D 投影，仅用偏移 viewport 截取 AABB+留白区域。
+    //    3D 绝不能把世界矩阵换到像素正交投影，否则图层会被投射到 RT 外而整层消失。
+    D3D11_VIEWPORT vp2{ (float)pad - minx, (float)pad - miny, width, height, 0.0f, 1.0f };
+    ID3D11ShaderResourceView* null_init_srvs[2] = { nullptr, nullptr };
+    ctx->PSSetShaderResources(0, 2, null_init_srvs);
     ctx->OMSetRenderTargets(1, &post_[0].rtv, nullptr);
+    ctx->RSSetViewports(1, &vp2);
     ctx->OMSetBlendState(blend_, nullptr, 0xFFFFFFFF);
+    ctx->OMSetDepthStencilState(depth_, 0);
+    ctx->RSSetState(raster_);
     float clr[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
     ctx->ClearRenderTargetView(post_[0].rtv, clr);
     effect_.bind(ctx);
-    effect_.apply(ctx, ortho2, world2, srv, p);
+    effect_.apply(ctx, viewProj, world, srv, p);
     ctx->IASetVertexBuffers(0, 1, is_2d ? &vb2d_ : &vb3d_, &stride, &off);
     ctx->IASetIndexBuffer(ib_, DXGI_FORMAT_R16_UINT, 0);
     ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ctx->DrawIndexed(6, 0, 0);
+
+    // 后续模糊/阴影 pass 都在整张 post RT 上工作，必须恢复 0..rw/rh 的 viewport。
+    D3D11_VIEWPORT vpPost{ 0.0f, 0.0f, (float)rw, (float)rh, 0.0f, 1.0f };
+    ctx->RSSetViewports(1, &vpPost);
 
     // 2) Kawase 模糊（乒乓，全屏覆写）
     int content = 0, other = 1;
@@ -856,6 +892,8 @@ bool Compositor::draw_layer_posted(ID3D11DeviceContext* ctx, ID3D11RenderTargetV
     }
 
     // 4) 合成回场景（定位四边形 + 预乘 SrcOver：out = src + shadow*(1-src.a)）
+    ID3D11ShaderResourceView* null_final_srvs[2] = { nullptr, nullptr };
+    ctx->PSSetShaderResources(0, 2, null_final_srvs);
     ctx->OMSetBlendState(blend_, nullptr, 0xFFFFFFFF);
     ctx->OMSetRenderTargets(1, &rtv, nullptr);
     D3D11_VIEWPORT vpsc{ 0.0f, 0.0f, width, height, 0.0f, 1.0f };
@@ -885,7 +923,10 @@ bool Compositor::draw_layer_posted(ID3D11DeviceContext* ctx, ID3D11RenderTargetV
     ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ctx->DrawIndexed(6, 0, 0);
 
+    // 恢复单 Pass 效果管线与原始 2D/3D 顶点缓冲，防止后续普通图层继续使用 post_vs_quad/post_ps_blit/vb2d 而消失。
     ctx->OMSetRenderTargets(1, &rtv, nullptr);
+    effect_.bind(ctx);
+    ctx->IASetVertexBuffers(0, 1, is_2d ? &vb2d_ : &vb3d_, &stride, &off);
     return true;
 }
 

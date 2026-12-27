@@ -50,6 +50,10 @@ private:
     bool hotkey_prev_ = false;
     bool was_iconic_ = false;
     bool logged_fs_mismatch_ = false;
+    // DXGI 目标状态迟滞：原始判定需连续稳定 300ms 才提交，避免前后台切换时每帧重建 WGC/DXGI。
+    bool want_dxgi_candidate_ = false;
+    bool want_dxgi_stable_ = false;
+    std::chrono::steady_clock::time_point want_dxgi_since_{};
     HMONITOR dxgi_monitor_ = nullptr;   // 当前 DXGI 兜底绑定的显示器（跨屏移动检测）
     std::string status_ = "waiting";
 };

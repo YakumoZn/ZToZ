@@ -1232,7 +1232,6 @@ static void build_diagnostics_window(UIState& st, const SceneCollection& collect
     info.vcam = vcam.running() ? "running" : "stopped";
 
     const std::string summary = diag_build_summary(info, settings.rtmp_key);
-    const std::string report = diag_build_report(info, settings.rtmp_key);
 
     ImGui::BeginChild("##diag_summary", ImVec2(0.0f, 210.0f), true);
     ImGui::TextUnformatted(summary.c_str());
@@ -1242,6 +1241,8 @@ static void build_diagnostics_window(UIState& st, const SceneCollection& collect
     ImGui::TextUnformatted(tr("diag.recent_logs"));
     const float footer_h = ImGui::GetFrameHeightWithSpacing() + 8.0f;
     ImGui::BeginChild("##diag_logs", ImVec2(0.0f, -footer_h), true);
+    // 上一帧位于底部（含首次打开）时，本次追加后自动跟随最新日志；用户上翻后不抢滚动。
+    const bool follow_latest = (ImGui::GetScrollMaxY() - ImGui::GetScrollY()) <= 2.0f;
     const std::vector<std::string> logs = diag_logs_snapshot();
     if (logs.empty()) {
         ImGui::TextDisabled("-");
@@ -1250,12 +1251,18 @@ static void build_diagnostics_window(UIState& st, const SceneCollection& collect
             const std::string safe = diag_sanitize(line, settings.rtmp_key);
             ImGui::TextUnformatted(safe.c_str());
         }
+        if (follow_latest) ImGui::SetScrollHereY(1.0f);
     }
     ImGui::EndChild();
 
-    if (ImGui::Button(tr("diag.copy"))) ImGui::SetClipboardText(report.c_str());
+    if (ImGui::Button(tr("diag.copy"))) {
+        // 复制时才生成完整报告；diag_build_report 会先补记未落的重复行摘要。
+        const std::string report = diag_build_report(info, settings.rtmp_key);
+        ImGui::SetClipboardText(report.c_str());
+    }
     ImGui::SameLine();
     if (ImGui::Button(tr("diag.export"))) {
+        const std::string report = diag_build_report(info, settings.rtmp_key);
         SYSTEMTIME lt{};
         GetLocalTime(&lt);
         wchar_t fn[64] = {};
