@@ -377,10 +377,10 @@ void Recorder::toggle_pause() {
     if (paused_) resume(); else pause();
 }
 
-void Recorder::push_audio(const float* samples, size_t frames) {
+void Recorder::push_audio(const float* mix, const float* desktop, const float* mic, size_t frames) {
     if (!started_ || paused_) return;
-    if (backend_ == 0) { mf_->push_audio(samples, frames); return; }
-    output_.push_audio(samples, frames);
+    if (backend_ == 0) { mf_->push_audio(mix, desktop, mic, frames); return; }
+    output_.push_audio(mix, frames);   // FFmpeg 回退：继续单轨主混音
 }
 
 void Recorder::capture_frame(ID3D11DeviceContext* ctx, ID3D11Texture2D* scene_tex) {

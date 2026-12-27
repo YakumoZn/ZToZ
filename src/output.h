@@ -113,7 +113,7 @@ public:
     void toggle_pause();
     bool paused() const { return paused_; }
     void capture_frame(ID3D11DeviceContext* ctx, ID3D11Texture2D* scene_tex);
-    void push_audio(const float* samples, size_t frames);   // 外部统一混音后喂入（与推流共用 PCM）
+    void push_audio(const float* mix, const float* desktop, const float* mic, size_t frames);   // 多音轨（单轨时 desktop/mic 可空）
     bool recording() const { return started_; }
     uint64_t frame_count() const;   // 定义在 output.cpp（MfRecorder 完整类型处）
     float elapsed_seconds() const;

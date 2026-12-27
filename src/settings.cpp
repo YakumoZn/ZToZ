@@ -8,6 +8,8 @@ using nlohmann::json;
 
 namespace z2z {
 
+static float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
 std::wstring exe_dir() {
     wchar_t exe[MAX_PATH] = {};
     DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
@@ -77,6 +79,16 @@ bool load_settings(AppSettings& s, const wchar_t* path) {
     s.recording_backend = j.value("recording_backend", 0);
     if (j.contains("audio_bitrate_kbps")) s.audio_bitrate_kbps = j["audio_bitrate_kbps"].get<int>();
     if (j.contains("enable_audio_recording")) s.enable_audio_recording = j["enable_audio_recording"].get<bool>();
+    s.record_multitrack_audio = j.value("record_multitrack_audio", false);
+    s.replay_buffer_enabled = j.value("replay_buffer_enabled", false);
+    s.replay_buffer_seconds = j.value("replay_buffer_seconds", 30);
+    if (s.replay_buffer_seconds < 5) s.replay_buffer_seconds = 5;
+    if (s.replay_buffer_seconds > 300) s.replay_buffer_seconds = 300;
+    s.mic_gate_enabled = j.value("mic_gate_enabled", false);
+    s.mic_gate_threshold_db = clampf(j.value("mic_gate_threshold_db", -42.0f), -80.0f, 0.0f);
+    s.audio_ducking_enabled = j.value("audio_ducking_enabled", false);
+    s.ducking_threshold_db = clampf(j.value("ducking_threshold_db", -30.0f), -60.0f, 0.0f);
+    s.ducking_amount_db = clampf(j.value("ducking_amount_db", -12.0f), -36.0f, 0.0f);
     s.rtmp_url = j.value("rtmp_url", std::string(""));
     s.rtmp_key = j.value("rtmp_key", std::string(""));
     s.stream_video_bitrate_kbps = j.value("stream_video_bitrate_kbps", 6000);
@@ -105,6 +117,10 @@ bool load_settings(AppSettings& s, const wchar_t* path) {
     if (j.contains("ui_scenes_w"))        s.ui_scenes_w = j["ui_scenes_w"].get<float>();
     if (j.contains("ui_controls_w"))      s.ui_controls_w = j["ui_controls_w"].get<float>();
     if (j.contains("snap_2d"))            s.snap_2d = j["snap_2d"].get<bool>();
+    if (j.contains("snap_distance_px")) {
+        float v = j["snap_distance_px"].get<float>();
+        s.snap_distance_px = (v < 0.0f) ? 0.0f : ((v > 100.0f) ? 100.0f : v);
+    }
     return true;
 }
 
@@ -129,6 +145,14 @@ bool save_settings(const AppSettings& s, const wchar_t* path) {
     j["recording_backend"] = s.recording_backend;
     j["audio_bitrate_kbps"] = s.audio_bitrate_kbps;
     j["enable_audio_recording"] = s.enable_audio_recording;
+    j["record_multitrack_audio"] = s.record_multitrack_audio;
+    j["replay_buffer_enabled"] = s.replay_buffer_enabled;
+    j["replay_buffer_seconds"] = s.replay_buffer_seconds;
+    j["mic_gate_enabled"] = s.mic_gate_enabled;
+    j["mic_gate_threshold_db"] = s.mic_gate_threshold_db;
+    j["audio_ducking_enabled"] = s.audio_ducking_enabled;
+    j["ducking_threshold_db"] = s.ducking_threshold_db;
+    j["ducking_amount_db"] = s.ducking_amount_db;
     j["rtmp_url"] = s.rtmp_url;
     j["rtmp_key"] = s.rtmp_key;
     j["stream_video_bitrate_kbps"] = s.stream_video_bitrate_kbps;
@@ -146,6 +170,7 @@ bool save_settings(const AppSettings& s, const wchar_t* path) {
     j["ui_scenes_w"] = s.ui_scenes_w;
     j["ui_controls_w"] = s.ui_controls_w;
     j["snap_2d"] = s.snap_2d;
+    j["snap_distance_px"] = s.snap_distance_px;
 
     std::ofstream ofs(path, std::ios::binary);
     if (!ofs) return false;

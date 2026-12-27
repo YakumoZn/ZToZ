@@ -32,7 +32,7 @@ public:
     bool paused() const { return paused_; }
 
     void capture_frame(ID3D11DeviceContext* ctx, ID3D11Texture2D* scene_tex);
-    void push_audio(const float* samples, size_t frames);   // float32 交错立体声 48kHz
+    void push_audio(const float* mix, const float* desktop, const float* mic, size_t frames);   // 多音轨（单轨时 desktop/mic 可空）
 
     bool recording() const { return started_; }
     uint64_t frame_count() const { return frames_written_.load(); }
@@ -47,7 +47,9 @@ private:
         LONGLONG pts_100ns = 0;
     };
     struct MfAudioChunk {
-        std::vector<int16_t> samples16;   // s16 交错立体声（float 已钳位转换）
+        std::vector<int16_t> samples16;   // 音轨 1：主混音（s16 交错立体声）
+        std::vector<int16_t> desktop16;   // 音轨 2：桌面总线（多轨）
+        std::vector<int16_t> mic16;       // 音轨 3：麦克风总线（多轨）
     };
 
     bool build_sink_writer(const wchar_t* path, bool hw, bool* hw_used);
@@ -97,6 +99,9 @@ private:
     bool sink_is_fmp4_ = false;   // true = 分片 sink（流固定 0/1）；false = 常规 URL sink
     DWORD video_stream_ = 0;      // 视频流下标（fMP4 固定 0）
     DWORD audio_stream_ = 1;      // 音频流下标（fMP4 固定 1）
+    DWORD desktop_stream_ = 0;    // 音轨 2（多轨，0=未启用）
+    DWORD mic_stream_ = 0;        // 音轨 3（多轨，0=未启用）
+    bool multitrack_ = false;
 
     std::thread writer_thread_;
     std::atomic<bool> running_{false};

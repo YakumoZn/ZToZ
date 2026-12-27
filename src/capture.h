@@ -68,6 +68,7 @@ private:
     ID3D11PixelShader* cursor_ps_ = nullptr;
     ID3D11SamplerState* cursor_samp_ = nullptr;
     ID3D11BlendState* cursor_blend_ = nullptr;
+    ID3D11RasterizerState* cursor_rs_ = nullptr;   // CULL_NONE，防全屏三角形被剔除
     int cursor_type_ = 0, cursor_w_ = 0, cursor_h_ = 0, cursor_hot_x_ = 0, cursor_hot_y_ = 0;
     bool cursor_visible_ = false, cursor_shape_dirty_ = false;
     int cursor_pos_x_ = 0, cursor_pos_y_ = 0;

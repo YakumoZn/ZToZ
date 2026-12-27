@@ -41,6 +41,14 @@ struct AppSettings {
     // 音频
     int audio_bitrate_kbps = 192;     // 128 / 192 / 320
     bool enable_audio_recording = true;
+    bool record_multitrack_audio = false;   // 原生 fMP4 多音轨（1 混音 / 2 桌面 / 3 麦克风）
+    bool replay_buffer_enabled = false;     // 回放缓冲（默认隐藏，输出页启用）
+    int replay_buffer_seconds = 30;         // 回放缓冲时长（秒，[5,300]）
+    bool mic_gate_enabled = false;          // 麦克风噪声门
+    float mic_gate_threshold_db = -42.0f;   // [-80, 0]
+    bool audio_ducking_enabled = false;     // 侧链闪避（人声自动压低桌面）
+    float ducking_threshold_db = -30.0f;    // [-60, 0]
+    float ducking_amount_db = -12.0f;       // [-36, 0]
 
     // RTMP 推流（仅存本机 settings.json，严禁写入 .z2z 工程）
     std::string rtmp_url;             // 推流服务器地址，如 rtmp://live.twitch.tv/app/
@@ -67,6 +75,7 @@ struct AppSettings {
 
     // 交互
     bool snap_2d = true;              // 2D 拖动吸附
+    float snap_distance_px = 4.0f;    // 2D 吸附阈值（像素，与 ui_preview.cpp 原硬编码一致）
 };
 
 bool load_settings(AppSettings& s, const wchar_t* path);

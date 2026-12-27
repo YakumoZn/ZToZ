@@ -19,6 +19,7 @@ extern ID3D11DeviceContext* g_ctx;
 extern LayerId g_drag_layer;
 extern bool g_drag_has_prev;
 extern DirectX::XMFLOAT3 g_drag_prev_world;
+extern bool g_resize_active;
 extern std::wstring g_last_project_path;
 extern bool g_cam_drag;
 extern std::vector<float> g_snap_guides_x;

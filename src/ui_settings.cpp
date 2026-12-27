@@ -278,6 +278,20 @@ void build_settings_modal(UIState& st, AppSettings& settings, Recorder& recorder
 
                 prop_cell(tr("settings.mouse_highlight"));
                 ImGui::Checkbox("##mousehl", &settings.mouse_highlight_enabled);
+
+                prop_cell(tr("settings.snap_enabled"));
+                ImGui::Checkbox("##snap2d", &settings.snap_2d);
+
+                prop_cell(tr("settings.snap_distance"));
+                if (!settings.snap_2d) ImGui::BeginDisabled();
+                ImGui::SetNextItemWidth(120.0f);
+                float snapd = settings.snap_distance_px;
+                if (ImGui::InputFloat("##snapd", &snapd, 1.0f, 1.0f, "%.1f px")) {
+                    if (snapd < 0.0f) snapd = 0.0f;
+                    if (snapd > 100.0f) snapd = 100.0f;
+                    settings.snap_distance_px = snapd;
+                }
+                if (!settings.snap_2d) ImGui::EndDisabled();
             } else if (st.settings_page == 1) {
                 if (recording) {
                     ImGui::TextColored(ImVec4(1, 0.3f, 0.3f, 1), "%s", tr("settings.recording_locked"));
@@ -389,6 +403,20 @@ void build_settings_modal(UIState& st, AppSettings& settings, Recorder& recorder
                     int cidx = (settings.container == "mkv") ? 1 : 0;
                     if (ImGui::Combo("##cont", &cidx, cont, 2)) settings.container = (cidx == 0) ? "mp4" : "mkv";
                 }
+
+                prop_cell(tr("settings.replay_enabled"));
+                ImGui::Checkbox("##replayon", &settings.replay_buffer_enabled);
+
+                prop_cell(tr("settings.replay_duration"));
+                if (!settings.replay_buffer_enabled) ImGui::BeginDisabled();
+                ImGui::SetNextItemWidth(120.0f);
+                int rbs = settings.replay_buffer_seconds;
+                if (ImGui::InputInt("##replaysec", &rbs, 5, 5)) {
+                    if (rbs < 5) rbs = 5;
+                    if (rbs > 300) rbs = 300;
+                    settings.replay_buffer_seconds = rbs;
+                }
+                if (!settings.replay_buffer_enabled) ImGui::EndDisabled();
             } else if (st.settings_page == 3) {
                 ImGui::TextDisabled("48 kHz, 2ch (stereo)");
                 prop_cell(tr("settings.audio_bitrate"));
@@ -398,6 +426,44 @@ void build_settings_modal(UIState& st, AppSettings& settings, Recorder& recorder
                     settings.audio_bitrate_kbps = (aidx == 0) ? 128 : (aidx == 2 ? 320 : 192);
                 prop_cell(tr("settings.audio_recording"));
                 ImGui::Checkbox("##arec", &settings.enable_audio_recording);
+
+                prop_cell(tr("settings.multitrack"));
+                ImGui::Checkbox("##mtrack", &settings.record_multitrack_audio);
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("settings.multitrack_tip"));
+
+                prop_cell(tr("settings.mic_gate"));
+                ImGui::Checkbox("##mgate", &settings.mic_gate_enabled);
+                prop_cell(tr("settings.mic_gate_threshold"));
+                if (!settings.mic_gate_enabled) ImGui::BeginDisabled();
+                ImGui::SetNextItemWidth(120.0f);
+                float mgt = settings.mic_gate_threshold_db;
+                if (ImGui::InputFloat("##mgatet", &mgt, 1.0f, 1.0f, "%.1f dB")) {
+                    if (mgt < -80.0f) mgt = -80.0f; if (mgt > 0.0f) mgt = 0.0f;
+                    settings.mic_gate_threshold_db = mgt;
+                }
+                if (!settings.mic_gate_enabled) ImGui::EndDisabled();
+
+                prop_cell(tr("settings.ducking"));
+                ImGui::Checkbox("##duck", &settings.audio_ducking_enabled);
+                prop_cell(tr("settings.ducking_threshold"));
+                if (!settings.audio_ducking_enabled) ImGui::BeginDisabled();
+                ImGui::SetNextItemWidth(120.0f);
+                float dth = settings.ducking_threshold_db;
+                if (ImGui::InputFloat("##duckt", &dth, 1.0f, 1.0f, "%.1f dB")) {
+                    if (dth < -60.0f) dth = -60.0f; if (dth > 0.0f) dth = 0.0f;
+                    settings.ducking_threshold_db = dth;
+                }
+                if (!settings.audio_ducking_enabled) ImGui::EndDisabled();
+
+                prop_cell(tr("settings.ducking_amount"));
+                if (!settings.audio_ducking_enabled) ImGui::BeginDisabled();
+                ImGui::SetNextItemWidth(120.0f);
+                float dam = settings.ducking_amount_db;
+                if (ImGui::InputFloat("##ducka", &dam, 1.0f, 1.0f, "%.1f dB")) {
+                    if (dam < -36.0f) dam = -36.0f; if (dam > 0.0f) dam = 0.0f;
+                    settings.ducking_amount_db = dam;
+                }
+                if (!settings.audio_ducking_enabled) ImGui::EndDisabled();
             } else if (st.settings_page == 4) {
                 // 虚拟摄像机：注册状态 + 注册/卸载
                 VcamRegState rs = vcam.check_registration();
@@ -433,20 +499,20 @@ void build_settings_modal(UIState& st, AppSettings& settings, Recorder& recorder
                 prop_cell(tr("stream.preset"));
                 const char* spresets[] = { tr("stream.preset_custom"), tr("stream.preset_bilibili"),
                                            tr("stream.preset_twitch"), tr("stream.preset_youtube") };
-                int pidx = settings.stream_preset_index;
+                int pidx = std::clamp(settings.stream_preset_index, 0, 3);
                 if (ImGui::Combo("##spreset", &pidx, spresets, 4)) {
                     settings.stream_preset_index = pidx;
-                    if (pidx == 2) settings.rtmp_url = "rtmp://live.twitch.tv/app/";
+                    if (pidx == 1)      settings.rtmp_url = "rtmp://live-push.bilivideo.com/live-bvc/";
+                    else if (pidx == 2) settings.rtmp_url = "rtmp://live.twitch.tv/app/";
                     else if (pidx == 3) settings.rtmp_url = "rtmp://a.rtmp.youtube.com/live2/";
                 }
-                if (pidx == 1 && settings.rtmp_url.empty())
-                    ImGui::TextDisabled("rtmp://live-push.bilivideo.com/live-bvc/");
 
                 prop_cell(tr("stream.url"));
                 char urlbuf[512];
                 memset(urlbuf, 0, sizeof(urlbuf));
                 strncpy(urlbuf, settings.rtmp_url.c_str(), sizeof(urlbuf) - 1);
-                if (ImGui::InputText("##surl", urlbuf, sizeof(urlbuf))) settings.rtmp_url = urlbuf;
+                if (ImGui::InputTextWithHint("##surl", "rtmp://...", urlbuf, sizeof(urlbuf)))
+                    settings.rtmp_url = urlbuf;
 
                 prop_cell(tr("stream.key"));
                 char keybuf[512];

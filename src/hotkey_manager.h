@@ -9,7 +9,7 @@
 
 namespace z2z {
 
-enum class HotkeyAction { None = 0, ToggleRecord = 1, TogglePause = 2, Screenshot = 3, ToggleStream = 4 };
+enum class HotkeyAction { None = 0, ToggleRecord = 1, TogglePause = 2, Screenshot = 3, ToggleStream = 4, SaveReplay = 5 };
 
 // 挂起动作：热键/托盘写入，主循环交换清零后分发
 inline std::atomic<int> g_pending_action{0};

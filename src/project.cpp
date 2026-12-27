@@ -490,9 +490,30 @@ std::string serialize_collection(SceneCollection& collection) {
 }
 
 bool save_project(const wchar_t* path, SceneCollection& collection) {
-    std::ofstream ofs(path, std::ios::binary);
-    if (!ofs) return false;
-    ofs << serialize_collection(collection);
+    if (!path) return false;
+    std::wstring tmp = std::wstring(path) + L".tmp";
+    std::wstring bak = std::wstring(path) + L".bak";
+
+    // 1) 写临时文件 + flush + 校验
+    {
+        std::ofstream ofs(tmp, std::ios::binary);
+        if (!ofs) return false;
+        ofs << serialize_collection(collection);
+        ofs.flush();
+        if (!ofs.good()) { ofs.close(); DeleteFileW(tmp.c_str()); return false; }
+        ofs.close();
+    }
+
+    // 2) 已有主文件 → 轮转为 .bak（失败容错，不丢新档）
+    if (GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES) {
+        MoveFileExW(path, bak.c_str(), MOVEFILE_REPLACE_EXISTING);
+    }
+
+    // 3) 原子移动 tmp → path
+    if (!MoveFileExW(tmp.c_str(), path, MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
     return true;
 }
 

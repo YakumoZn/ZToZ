@@ -17,6 +17,7 @@
 #include "output.h"
 #include "vcam_output.h"
 #include "streamer.h"
+#include "replay_buffer.h"
 #include "settings.h"
 #include "i18n.h"
 #include "project.h"
@@ -65,7 +66,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (g_tray.handle_message(h, m, w, l)) return 0;   // 托盘消息（含 TaskbarCreated 重建）
     if (m == WM_HOTKEY) {
         int i = (int)w - 0x1000;
-        if (i >= 0 && i < 4) g_pending_action = i + 1;
+        if (i >= 0 && i < 5) g_pending_action = i + 1;
         return 0;
     }
     if (m == WM_CLOSE) {
@@ -148,6 +149,120 @@ static bool create_window_device(HWND& hwnd, int w, int h,
     return true;
 }
 
+// ---- 崩溃遗留未封口 fMP4 修复（哨兵精准定位）----
+static uint32_t rv_rd32(const uint8_t* p) { return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]; }
+static uint64_t rv_rd64(const uint8_t* p) { return ((uint64_t)rv_rd32(p) << 32) | rv_rd32(p + 4); }
+static void rv_wr32(uint8_t* p, uint32_t v) { p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v; }
+static void rv_wr64(uint8_t* p, uint64_t v) { rv_wr32(p, (uint32_t)(v >> 32)); rv_wr32(p + 4, (uint32_t)v); }
+
+static const char* g_startup_notice = nullptr;
+
+static void recover_unfinalized_fmp4() {
+    std::wstring sent = exe_dir() + L"\\.z2z_rec_active";
+    std::wstring path;
+    {
+        FILE* f = nullptr;
+        if (_wfopen_s(&f, sent.c_str(), L"rb") != 0 || !f) return;
+        char buf[1024] = {};
+        size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+        fclose(f);
+        if (n > 0) path = wide_from_utf8(std::string(buf, n));
+    }
+    DeleteFileW(sent.c_str());   // 无论成功与否删哨兵，防启动死循环
+    if (path.empty() || GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    LARGE_INTEGER sz{};
+    GetFileSizeEx(h, &sz);
+    if (sz.QuadPart <= 64) { CloseHandle(h); return; }
+
+    std::vector<uint8_t> d((size_t)sz.QuadPart);
+    DWORD rd = 0;
+    ReadFile(h, d.data(), (DWORD)d.size(), &rd, nullptr);
+    if (rd != d.size()) { CloseHandle(h); return; }
+
+    // 顶层 box 扫描：valid_end（最后一个完整 box 结束）+ 统计 moof
+    size_t off = 0, n = d.size();
+    uint64_t valid_end = 0;
+    uint32_t moof_count = 0;
+    bool has_moov = false;
+    while (off + 8 <= n) {
+        uint64_t size = rv_rd32(d.data() + off);
+        uint32_t cc = rv_rd32(d.data() + off + 4);
+        uint64_t hdr = 8;
+        if (size == 1) { if (off + 16 > n) break; size = rv_rd64(d.data() + off + 8); hdr = 16; }
+        else if (size == 0) size = n - off;
+        if (size < hdr || off + size > n) break;   // 半截 box
+        if (cc == 0x6D6F6F76) has_moov = true;
+        else if (cc == 0x6D6F6F66) ++moof_count;
+        valid_end = off + size;
+        off += size;
+    }
+    if (!has_moov) { CloseHandle(h); return; }
+
+    // 截断半截残留
+    bool truncated = false;
+    uint64_t trunc_bytes = 0;
+    if (off < n) {
+        trunc_bytes = (uint64_t)n - valid_end;
+        LARGE_INTEGER np{}; np.QuadPart = (LONGLONG)valid_end;
+        SetFilePointerEx(h, np, nullptr, FILE_BEGIN);
+        SetEndOfFile(h);
+        d.resize((size_t)valid_end);
+        truncated = true;
+    }
+
+    // 若 mvhd.duration == 0，按分片数（GOP≈1s）回填
+    bool patched = false;
+    double dur_sec = 0.0;
+    size_t o2 = 0;
+    while (o2 + 8 <= d.size()) {
+        uint64_t size = rv_rd32(d.data() + o2); uint32_t cc = rv_rd32(d.data() + o2 + 4);
+        uint64_t hdr = 8;
+        if (size == 1) { if (o2 + 16 > d.size()) break; size = rv_rd64(d.data() + o2 + 8); hdr = 16; }
+        else if (size == 0) size = d.size() - o2;
+        if (size < hdr || o2 + size > d.size()) break;
+        if (cc == 0x6D6F6F76) {
+            size_t p = o2 + hdr, end = o2 + size;
+            while (p + 8 <= end) {
+                uint64_t s2 = rv_rd32(d.data() + p); uint32_t c2 = rv_rd32(d.data() + p + 4);
+                size_t h2 = 8;
+                if (s2 == 1) { if (p + 16 > end) break; s2 = rv_rd64(d.data() + p + 8); h2 = 16; }
+                else if (s2 == 0) break;
+                if (s2 < h2 || p + s2 > end) break;
+                if (c2 == 0x6D766864 /*mvhd*/) {
+                    uint8_t ver = d[p + h2];
+                    uint32_t ts = 0; uint64_t dur = 0;
+                    if (ver == 1 && s2 >= h2 + 32) { ts = rv_rd32(d.data() + p + h2 + 20); dur = rv_rd64(d.data() + p + h2 + 24); }
+                    else if (ver == 0 && s2 >= h2 + 20) { ts = rv_rd32(d.data() + p + h2 + 12); dur = rv_rd32(d.data() + p + h2 + 16); }
+                    if (dur == 0 && ts > 0 && moof_count > 0) {
+                        dur_sec = (double)(moof_count - 1) + 0.5;
+                        if (dur_sec < 0.1) dur_sec = 0.1;
+                        if (ver == 1) rv_wr64(d.data() + p + h2 + 24, (uint64_t)(dur_sec * ts));
+                        else rv_wr32(d.data() + p + h2 + 16, (uint32_t)(dur_sec * ts));
+                        patched = true;
+                    }
+                }
+                p += s2;
+            }
+        }
+        o2 += size;
+    }
+
+    if (truncated || patched) {
+        SetFilePointerEx(h, { 0 }, nullptr, FILE_BEGIN);
+        DWORD wr = 0;
+        WriteFile(h, d.data(), (DWORD)d.size(), &wr, nullptr);
+        FlushFileBuffers(h);
+        std::printf("[recovery] repaired %ls (truncated %llu bytes, dur=%.2fs)\n",
+                    path.c_str(), (unsigned long long)trunc_bytes, dur_sec);
+        fflush(stdout);
+        g_startup_notice = tr("recovery.repaired");
+    }
+    CloseHandle(h);
+}
+
 int main() {
     // 静默注册/卸载入口：自提权后由 ShellExecuteEx(runas) 调用自身，不经 cmd.exe。
     // 在创建窗口/D3D11/ImGui 之前拦截并直接返回。
@@ -183,6 +298,7 @@ int main() {
     AppSettings settings;
     load_settings(settings, settings_path().c_str());
     i18n_load(settings.language);
+    recover_unfinalized_fmp4();   // 修复崩溃遗留的未封口 fMP4
     register_builtin_effects();   // 显式注册内置效果（幂等）
     SetWindowTextW(hwnd, wide_from_utf8(app_window_title()).c_str());
     SetWindowDisplayAffinity(hwnd, settings.hide_from_capture ? WDA_EXCLUDEFROMCAPTURE : WDA_NONE);
@@ -193,6 +309,7 @@ int main() {
     g_hotkeys.register_hotkey("core.record.pause", "hotkey.cat_record", "hotkey.pause", MOD_CONTROL | MOD_ALT, 'P', (int)HotkeyAction::TogglePause);
     g_hotkeys.register_hotkey("core.capture.screenshot", "hotkey.cat_record", "hotkey.screenshot", MOD_CONTROL | MOD_ALT, 'S', (int)HotkeyAction::Screenshot);
     g_hotkeys.register_hotkey("core.stream.toggle", "hotkey.cat_stream", "hotkey.stream", MOD_CONTROL | MOD_ALT, 'L', (int)HotkeyAction::ToggleStream);
+    g_hotkeys.register_hotkey("core.replay.save", "hotkey.cat_record", "hotkey.save_replay", MOD_CONTROL | MOD_ALT, 'B', (int)HotkeyAction::SaveReplay);
     g_hotkeys.apply(settings);
     g_tray.init(hwnd);
     g_tray.on_show_window = [hwnd]() { ShowWindow(hwnd, SW_RESTORE); SetForegroundWindow(hwnd); };
@@ -226,6 +343,9 @@ int main() {
 
     Recorder recorder;
     recorder.init(dev);
+
+    ReplayBuffer replay;
+    replay.init(dev);
 
     VcamOutput vcam;
     vcam.init(dev);
@@ -297,8 +417,18 @@ int main() {
     // 工作区自动加载 / 关闭自动保存
     std::wstring workspace_path = exe_dir() + L"\\workspace.z2z";
     if (GetFileAttributesW(workspace_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
-        load_project(workspace_path.c_str(), collection, sources, source_list, all_textures, dev);
-        std::printf("[main] loaded workspace.z2z\n");
+        bool ok = load_project(workspace_path.c_str(), collection, sources, source_list, all_textures, dev);
+        if (ok) {
+            std::printf("[main] loaded workspace.z2z\n");
+        } else {
+            // 主工程损坏/截断 → 尝试 .bak 备份恢复
+            std::wstring bak = workspace_path + L".bak";
+            if (GetFileAttributesW(bak.c_str()) != INVALID_FILE_ATTRIBUTES &&
+                load_project(bak.c_str(), collection, sources, source_list, all_textures, dev)) {
+                std::printf("[project] workspace.z2z corrupted, restored from workspace.z2z.bak\n");
+                g_startup_notice = tr("project.restored_bak");
+            }
+        }
     } else {
         // 首次启动：加载便携默认展示场景，并保存为 workspace.z2z
         std::wstring demo = exe_dir() + L"\\assets\\once.z2z";
@@ -319,6 +449,11 @@ int main() {
     }
 
     UIState ui_state;
+    if (g_startup_notice) {
+        snprintf(ui_state.status_msg, sizeof(ui_state.status_msg), "%s", g_startup_notice);
+        ui_state.status_msg_until = 5.0;   // 首帧后约 5 秒（ImGui::GetTime 起点）
+        g_startup_notice = nullptr;
+    }
     CompositionCommandQueue queue;
     History history;
     AudioMixer mixer;
@@ -338,13 +473,16 @@ int main() {
             eff_w = scene->width; eff_h = scene->height; eff_fps = scene->fps;
         }
 
-        // 画布尺寸变化（录制中禁止）
-        if (!recorder.recording() && (eff_w != canvas_w || eff_h != canvas_h)) {
+        // 画布尺寸变化（录制/回放运行中禁止，防止 scene_tex 尺寸突变）
+        if (!recorder.recording() && !replay.running() && (eff_w != canvas_w || eff_h != canvas_h)) {
             create_canvas(eff_w, eff_h);
         }
 
         ui_new_frame();
-        ui_build(ui_state, collection, queue, source_list, sources, all_textures, recorder, vcam, streamer, scene_srv, scene_tex, eff_w, eff_h, eff_fps, settings, history, mixer, update_info);
+        ui_build(ui_state, collection, queue, source_list, sources, all_textures, recorder, vcam, streamer, replay, scene_srv, scene_tex, eff_w, eff_h, eff_fps, settings, history, mixer, update_info);
+
+        // 设置中关闭回放缓冲时，安全停止正在运行的实例
+        if (replay.running() && !settings.replay_buffer_enabled) replay.stop();
 
         queue.drain_into(collection, sources, (float)canvas_w, (float)canvas_h, &history, ui_state.ui_gesture_active, dev);
 
@@ -367,6 +505,7 @@ int main() {
                 case 2: ui_action_toggle_pause(recorder); break;
                 case 3: ui_action_screenshot(ui_state, settings, scene_tex, canvas_w, canvas_h); break;
                 case 4: ui_action_toggle_stream(ui_state, settings, streamer, sc); break;
+                case 5: replay.save_replay(); break;
                 default: break;
                 }
             }
@@ -470,6 +609,7 @@ int main() {
             comp.render(ctx, scene_rtv, collection, (float)canvas_w, (float)canvas_h);
             recorder.capture_frame(ctx, scene_tex);
             vcam.capture_frame(ctx, scene_tex, canvas_w, canvas_h, eff_fps);
+            replay.capture_frame(ctx, scene_tex);
             streamer.capture_frame(ctx, scene_tex, canvas_w, canvas_h, eff_fps);
 
             // 统一音频：每帧按真实 dt 混音一次，同时喂给录屏 + 推流（互不抢占），并保持电平表实时
@@ -482,9 +622,18 @@ int main() {
                 if (af < 1) af = 1;
                 if (af > 4800) af = 4800;
                 std::vector<float> abuf(af * 2);
-                mixer.mix(scene, &collection, z0, af, abuf.data(), nullptr);
+                std::vector<float> desktop_buf(af * 2), mic_buf(af * 2);
+                AudioBusParams bp;
+                bp.mic_gate_enabled = settings.mic_gate_enabled;
+                bp.mic_gate_threshold_db = settings.mic_gate_threshold_db;
+                bp.audio_ducking_enabled = settings.audio_ducking_enabled;
+                bp.ducking_threshold_db = settings.ducking_threshold_db;
+                bp.ducking_amount_db = settings.ducking_amount_db;
+                mixer.mix(scene, &collection, z0, af, abuf.data(), nullptr,
+                          desktop_buf.data(), mic_buf.data(), &bp);
                 if (recorder.recording() && !recorder.paused())
-                    recorder.push_audio(abuf.data(), af);
+                    recorder.push_audio(abuf.data(), desktop_buf.data(), mic_buf.data(), af);
+                replay.push_audio(abuf.data(), af);
                 if (streamer.streaming())
                     streamer.push_audio_pcm(abuf.data(), af);
             }
@@ -509,6 +658,7 @@ int main() {
     save_project(workspace_path.c_str(), collection);
 
     recorder.shutdown();
+    replay.shutdown();
     vcam.shutdown();
     streamer.shutdown();
     g_hotkeys.shutdown();

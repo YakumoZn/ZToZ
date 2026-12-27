@@ -362,6 +362,16 @@ ProcessLoopbackCapture* AudioMixer::process_capture_for(DWORD pid) {
     return raw;
 }
 
+const float* AudioMixer::tick_snapshot(const void* key, size_t frames,
+                                       const std::function<void(float*, size_t)>& reader) {
+    auto it = tick_snap_.find(key);
+    if (it != tick_snap_.end()) return it->second.data();
+    std::vector<float>& buf = tick_snap_[key];
+    buf.resize(frames * 2);
+    reader(buf.data(), frames);
+    return buf.data();
+}
+
 void AudioMixer::process_layer_effects(const Layer* l, float* interleaved, size_t frames) {
     // 音频线程：按效果栈顺序串行执行（无锁、无 heap 分配、无 ImGui）
     for (auto& fx : l->effects) {
@@ -373,25 +383,94 @@ void AudioMixer::process_layer_effects(const Layer* l, float* interleaved, size_
     }
 }
 
+enum class Bus { None, Desktop, Mic };
+
 void AudioMixer::mix(const Scene* scene, const SceneCollection* collection,
                      const ScreenToWorldZ0& z0, size_t frames, float* dst,
-                     std::vector<std::pair<float, float>>* levels) {
+                     std::vector<std::pair<float, float>>* levels,
+                     float* desktop_bus, float* mic_bus, const AudioBusParams* params) {
     for (size_t i = 0; i < frames * 2; ++i) dst[i] = 0.0f;
+    if (desktop_bus) for (size_t i = 0; i < frames * 2; ++i) desktop_bus[i] = 0.0f;
+    if (mic_bus) for (size_t i = 0; i < frames * 2; ++i) mic_bus[i] = 0.0f;
     if (levels) levels->clear();
     if (!scene) return;
-    mix_into(scene, collection, z0, frames, dst, levels, 0);
+    tick_snap_.clear();   // 每个音频 tick 重置快照缓存（Pull-Once, Read-Many）
 
-    for (size_t i = 0; i < frames * 2; ++i) {
-        float v = dst[i];
-        if (v > 1.0f) v = 1.0f;
-        else if (v < -1.0f) v = -1.0f;
-        dst[i] = v;
+    // 空间 mic/desktop 分量（用于对主混音施加同一门限/闪避增益）
+    std::vector<float> sp_desktop(frames * 2, 0.0f);
+    std::vector<float> sp_mic(frames * 2, 0.0f);
+    mix_into(scene, collection, z0, frames, dst, levels, 0, desktop_bus, mic_bus,
+             sp_desktop.data(), sp_mic.data());
+
+    if (params) {
+        // 其他分量（嵌套合成等，不参与门限/闪避）
+        std::vector<float> other(frames * 2, 0.0f);
+        for (size_t i = 0; i < frames * 2; ++i) other[i] = dst[i] - sp_desktop[i] - sp_mic[i];
+
+        float gate_target = 1.0f, duck_target = 1.0f;
+        float env_db = -100.0f;
+        float sum = 0.0f;
+        if (mic_bus) {
+            for (size_t i = 0; i < frames * 2; ++i) sum += mic_bus[i] * mic_bus[i];
+            float rms = sqrtf(sum / (frames * 2 > 0 ? (float)(frames * 2) : 1.0f));
+            env_db = 20.0f * log10f(rms + 1e-9f);
+        }
+        if (params->mic_gate_enabled) {
+            const float thr = params->mic_gate_threshold_db;
+            const float hyst = 3.5f;   // 迟滞防门限附近抽搐
+            if (gate_open_) {
+                if (env_db < thr - hyst) { gate_open_ = false; gate_target = 0.0f; }
+                else gate_target = 1.0f;
+            } else {
+                if (env_db > thr) { gate_open_ = true; gate_target = 1.0f; }
+                else gate_target = 0.0f;
+            }
+        } else { gate_target = 1.0f; gate_open_ = true; }
+
+        if (params->audio_ducking_enabled) {
+            float duck_env = gate_open_ ? env_db : -100.0f;   // 门关视为静音
+            if (duck_env > params->ducking_threshold_db) duck_target = powf(10.0f, params->ducking_amount_db / 20.0f);
+            else duck_target = 1.0f;
+        } else { duck_target = 1.0f; }
+
+        // per-sample 平滑斜坡（attack/release），杜绝硬切爆音
+        const float ga_att = 1.0f - expf(-1.0f / (0.005f * 48000.0f));    // 5 ms
+        const float ga_rel = 1.0f - expf(-1.0f / (0.150f * 48000.0f));    // 150 ms
+        const float da_att = 1.0f - expf(-1.0f / (0.015f * 48000.0f));    // 15 ms
+        const float da_rel = 1.0f - expf(-1.0f / (0.300f * 48000.0f));    // 300 ms
+        for (size_t i = 0; i < frames; ++i) {
+            float ga = (gate_target > gate_gain_) ? ga_att : ga_rel;
+            gate_gain_ += (gate_target - gate_gain_) * ga;
+            float da = (duck_target > duck_gain_) ? da_att : da_rel;
+            duck_gain_ += (duck_target - duck_gain_) * da;
+            if (mic_bus) { mic_bus[i * 2] *= gate_gain_; mic_bus[i * 2 + 1] *= gate_gain_; }
+            if (desktop_bus) { desktop_bus[i * 2] *= duck_gain_; desktop_bus[i * 2 + 1] *= duck_gain_; }
+            sp_mic[i * 2] *= gate_gain_; sp_mic[i * 2 + 1] *= gate_gain_;
+            sp_desktop[i * 2] *= duck_gain_; sp_desktop[i * 2 + 1] *= duck_gain_;
+        }
+        // 重构主混音 = 闪避后 desktop + 门控后 mic + 其他
+        for (size_t i = 0; i < frames * 2; ++i) dst[i] = sp_desktop[i] + sp_mic[i] + other[i];
     }
+
+    // 三路总线统一限幅 + NaN/Inf 置零（防多图层叠加溢出爆炸）
+    auto clamp_buf = [&](float* buf) {
+        if (!buf) return;
+        for (size_t i = 0; i < frames * 2; ++i) {
+            float v = buf[i];
+            if (!(v == v) || v > 1.0f) v = (v == v) ? 1.0f : 0.0f;   // NaN/Inf → 0
+            else if (v < -1.0f) v = -1.0f;
+            buf[i] = v;
+        }
+    };
+    clamp_buf(dst);
+    clamp_buf(desktop_bus);
+    clamp_buf(mic_bus);
 }
 
 void AudioMixer::mix_into(const Scene* scene, const SceneCollection* collection,
                           const ScreenToWorldZ0& z0, size_t frames, float* dst,
-                          std::vector<std::pair<float, float>>* levels, int depth) {
+                          std::vector<std::pair<float, float>>* levels, int depth,
+                          float* desktop_bus, float* mic_bus, float* sp_desktop, float* sp_mic) {
     if (!scene) return;
 
     XMVECTOR cam_pos = scene->camera.world_position(scene, z0);
@@ -399,6 +478,36 @@ void AudioMixer::mix_into(const Scene* scene, const SceneCollection* collection,
     XMVECTOR forward = XMVector3Normalize(cam_tgt - cam_pos);
     XMVECTOR up = scene->camera.world_up(scene, z0);
     XMVECTOR right = XMVector3Normalize(XMVector3Cross(up, forward));
+
+    // 统一累加辅助：spatial3d 时主混音走空间化，2D 总线取空间前信号；空间分量单独累加供门限/闪避
+    auto add_audio = [&](const float* src, bool spatial3d, float lg, float rg, Bus bt, float& peakL, float& peakR) {
+        float* db = (bt == Bus::Desktop) ? desktop_bus : nullptr;
+        float* mb = (bt == Bus::Mic) ? mic_bus : nullptr;
+        float* sd = (bt == Bus::Desktop) ? sp_desktop : nullptr;
+        float* sm = (bt == Bus::Mic) ? sp_mic : nullptr;
+        if (!spatial3d) {
+            for (size_t i = 0; i < frames; ++i) {
+                float sL = src[i * 2], sR = src[i * 2 + 1];
+                dst[i * 2] += sL; dst[i * 2 + 1] += sR;
+                peakL = std::max(peakL, std::fabs(sL)); peakR = std::max(peakR, std::fabs(sR));
+                if (db) { db[i * 2] += sL; db[i * 2 + 1] += sR; }
+                if (mb) { mb[i * 2] += sL; mb[i * 2 + 1] += sR; }
+                if (sd) { sd[i * 2] += sL; sd[i * 2 + 1] += sR; }
+                if (sm) { sm[i * 2] += sL; sm[i * 2 + 1] += sR; }
+            }
+        } else {
+            for (size_t i = 0; i < frames; ++i) {
+                float mono = (src[i * 2] + src[i * 2 + 1]) * 0.5f;
+                float sL = mono * lg, sR = mono * rg;
+                dst[i * 2] += sL; dst[i * 2 + 1] += sR;
+                peakL = std::max(peakL, std::fabs(sL)); peakR = std::max(peakR, std::fabs(sR));
+                if (db) { db[i * 2] += src[i * 2]; db[i * 2 + 1] += src[i * 2 + 1]; }
+                if (mb) { mb[i * 2] += src[i * 2]; mb[i * 2 + 1] += src[i * 2 + 1]; }
+                if (sd) { sd[i * 2] += sL; sd[i * 2 + 1] += sR; }
+                if (sm) { sm[i * 2] += sL; sm[i * 2 + 1] += sR; }
+            }
+        }
+    };
 
     std::vector<float> src(frames * 2);
     for (auto& l : scene->layers()) {
@@ -410,7 +519,8 @@ void AudioMixer::mix_into(const Scene* scene, const SceneCollection* collection,
             if (!target || target->width <= 0 || target->height <= 0) continue;
             std::vector<float> child(frames * 2, 0.0f);
             ScreenToWorldZ0 z0c = reference_z0((float)target->width, (float)target->height);
-            mix_into(target, collection, z0c, frames, child.data(), levels, depth + 1);
+            mix_into(target, collection, z0c, frames, child.data(), levels, depth + 1,
+                     desktop_bus, mic_bus, sp_desktop, sp_mic);
             if (!l->is_3d) {
                 for (size_t i = 0; i < frames * 2; ++i) dst[i] += child[i];
             } else {
@@ -425,37 +535,25 @@ void AudioMixer::mix_into(const Scene* scene, const SceneCollection* collection,
             continue;
         }
 
-        // 媒体源图层：自带音轨时接入混音（始终消费缓冲，防止满载卡死解码；仅非静音时混入）
+        // 媒体源图层（桌面总线）
         if (l->is_media) {
             auto* ms = dynamic_cast<MediaSource*>(l->source.get());
             float peakL = 0.0f, peakR = 0.0f;
             if (l->visible && ms && ms->have_audio()) {
-                ms->read_audio(src.data(), frames);   // 静音也消费，防止环形缓冲满载
+                const float* snap = tick_snapshot(ms, frames, [&](float* d, size_t n) { ms->read_audio(d, n); });
+                std::copy(snap, snap + frames * 2, src.data());
                 if (!l->media_props.muted) {
                     float vol = l->media_props.volume;
-                    for (size_t i = 0; i < frames * 2; ++i) src[i] *= vol;   // 音量
-                    process_layer_effects(l.get(), src.data(), frames);      // 音频效果栈
-                    if (!l->is_3d) {
-                        for (size_t i = 0; i < frames; ++i) {
-                            float sL = src[i * 2], sR = src[i * 2 + 1];
-                            dst[i * 2] += sL; dst[i * 2 + 1] += sR;
-                            peakL = std::max(peakL, std::fabs(sL));
-                            peakR = std::max(peakR, std::fabs(sR));
-                        }
-                    } else {
-                        float lg = 0.0f, rg = 0.0f;
+                    for (size_t i = 0; i < frames * 2; ++i) src[i] *= vol;
+                    process_layer_effects(l.get(), src.data(), frames);
+                    if (!l->is_3d) add_audio(src.data(), false, 0, 0, Bus::Desktop, peakL, peakR);
+                    else {
+                        float lg = 0, rg = 0;
                         spatial_gain(l.get(), scene, z0, &lg, &rg);
-                        for (size_t i = 0; i < frames; ++i) {
-                            float mono = (src[i * 2] + src[i * 2 + 1]) * 0.5f;
-                            float sL = mono * lg, sR = mono * rg;
-                            dst[i * 2] += sL; dst[i * 2 + 1] += sR;
-                            peakL = std::max(peakL, std::fabs(sL));
-                            peakR = std::max(peakR, std::fabs(sR));
-                        }
+                        add_audio(src.data(), true, lg, rg, Bus::Desktop, peakL, peakR);
                     }
                 }
             }
-            // 依据本帧实际混入量更新电平表（音量/静音/暂停/3D 衰减实时反映并平滑归零）
             auto& p = levels_[l->id];
             p.first = std::max(peakL, p.first * 0.85f);
             p.second = std::max(peakR, p.second * 0.85f);
@@ -463,31 +561,22 @@ void AudioMixer::mix_into(const Scene* scene, const SceneCollection* collection,
             continue;
         }
 
-        // 浏览器源图层：control_audio 时接入混音（始终消费缓冲防堵管道；仅非静音时混入）
+        // 浏览器源图层（桌面总线）
         if (l->is_browser) {
             auto* bs = dynamic_cast<BrowserSource*>(l->source.get());
             float peakL = 0.0f, peakR = 0.0f;
             if (l->visible && bs && l->browser_props.control_audio) {
-                bs->read_audio(src.data(), frames);
+                const float* snap = tick_snapshot(bs, frames, [&](float* d, size_t n) { bs->read_audio(d, n); });
+                std::copy(snap, snap + frames * 2, src.data());
                 if (!l->browser_props.muted) {
                     float vol = l->browser_props.volume;
-                    for (size_t i = 0; i < frames * 2; ++i) src[i] *= vol;   // 音量
-                    process_layer_effects(l.get(), src.data(), frames);      // 音频效果栈
-                    if (!l->is_3d) {
-                        for (size_t i = 0; i < frames; ++i) {
-                            float sL = src[i * 2], sR = src[i * 2 + 1];
-                            dst[i * 2] += sL; dst[i * 2 + 1] += sR;
-                            peakL = std::max(peakL, std::fabs(sL)); peakR = std::max(peakR, std::fabs(sR));
-                        }
-                    } else {
-                        float lg = 0.0f, rg = 0.0f;
+                    for (size_t i = 0; i < frames * 2; ++i) src[i] *= vol;
+                    process_layer_effects(l.get(), src.data(), frames);
+                    if (!l->is_3d) add_audio(src.data(), false, 0, 0, Bus::Desktop, peakL, peakR);
+                    else {
+                        float lg = 0, rg = 0;
                         spatial_gain(l.get(), scene, z0, &lg, &rg);
-                        for (size_t i = 0; i < frames; ++i) {
-                            float mono = (src[i * 2] + src[i * 2 + 1]) * 0.5f;
-                            float sL = mono * lg, sR = mono * rg;
-                            dst[i * 2] += sL; dst[i * 2 + 1] += sR;
-                            peakL = std::max(peakL, std::fabs(sL)); peakR = std::max(peakR, std::fabs(sR));
-                        }
+                        add_audio(src.data(), true, lg, rg, Bus::Desktop, peakL, peakR);
                     }
                 }
             }
@@ -498,7 +587,7 @@ void AudioMixer::mix_into(const Scene* scene, const SceneCollection* collection,
             continue;
         }
 
-        // 窗口/游戏采集图层：开启「采集该进程音频」时接入进程环回（实时 HWND→PID + 热切换）
+        // 窗口/游戏采集图层（进程环回，桌面总线）
         if ((l->is_window || l->is_game) && l->has_audio()) {
             DWORD pid = 0;
             if (auto* ws = dynamic_cast<WindowCaptureSource*>(l->source.get())) pid = ws->target_pid();
@@ -506,25 +595,16 @@ void AudioMixer::mix_into(const Scene* scene, const SceneCollection* collection,
             float peakL = 0.0f, peakR = 0.0f;
             if (l->visible && !l->audio_muted && pid) {
                 ProcessLoopbackCapture* pcap = process_capture_for(pid);
-                if (pcap) pcap->read(src.data(), frames); else std::fill(src.begin(), src.end(), 0.0f);
+                const float* snap = tick_snapshot(pcap, frames, [&](float* d, size_t n) { if (pcap) pcap->read(d, n); else std::memset(d, 0, n * sizeof(float)); });
+                std::copy(snap, snap + frames * 2, src.data());
                 float vol = l->audio_volume;
-                for (size_t i = 0; i < frames * 2; ++i) src[i] *= vol;   // 音量
-                process_layer_effects(l.get(), src.data(), frames);      // 音频效果栈
-                if (!l->is_3d) {
-                    for (size_t i = 0; i < frames; ++i) {
-                        float sL = src[i * 2], sR = src[i * 2 + 1];
-                        dst[i * 2] += sL; dst[i * 2 + 1] += sR;
-                        peakL = std::max(peakL, std::fabs(sL)); peakR = std::max(peakR, std::fabs(sR));
-                    }
-                } else {
-                    float lg = 0.0f, rg = 0.0f;
+                for (size_t i = 0; i < frames * 2; ++i) src[i] *= vol;
+                process_layer_effects(l.get(), src.data(), frames);
+                if (!l->is_3d) add_audio(src.data(), false, 0, 0, Bus::Desktop, peakL, peakR);
+                else {
+                    float lg = 0, rg = 0;
                     spatial_gain(l.get(), scene, z0, &lg, &rg);
-                    for (size_t i = 0; i < frames; ++i) {
-                        float mono = (src[i * 2] + src[i * 2 + 1]) * 0.5f;
-                        float sL = mono * lg, sR = mono * rg;
-                        dst[i * 2] += sL; dst[i * 2 + 1] += sR;
-                        peakL = std::max(peakL, std::fabs(sL)); peakR = std::max(peakR, std::fabs(sR));
-                    }
+                    add_audio(src.data(), true, lg, rg, Bus::Desktop, peakL, peakR);
                 }
             }
             auto& p = levels_[l->id];
@@ -536,27 +616,26 @@ void AudioMixer::mix_into(const Scene* scene, const SceneCollection* collection,
 
         if (!l->is_audio) continue;
         float peakL = 0.0f, peakR = 0.0f;
+        // 麦克风 → Mic 总线；桌面环回 / 进程环回 → Desktop 总线
+        Bus bt = (l->audio_kind == AudioCaptureKind::Microphone) ? Bus::Mic : Bus::Desktop;
 
         if (l->visible && !l->audio_muted) {
+            const float* snap;
             if (l->audio_kind == AudioCaptureKind::ProcessLoopback) {
                 DWORD pid = (DWORD)std::atoi(l->audio_device_id.c_str());
                 ProcessLoopbackCapture* pcap = process_capture_for(pid);
-                if (pcap) pcap->read(src.data(), frames); else std::fill(src.begin(), src.end(), 0.0f);
+                snap = tick_snapshot(pcap, frames, [&](float* d, size_t n) { if (pcap) pcap->read(d, n); else std::memset(d, 0, n * sizeof(float)); });
             } else {
                 WasapiAudioCapture* cap = capture_for(l->audio_kind, l->audio_device_id);
-                if (cap) cap->read(src.data(), frames); else std::fill(src.begin(), src.end(), 0.0f);
+                snap = tick_snapshot(cap, frames, [&](float* d, size_t n) { if (cap) cap->read(d, n); else std::memset(d, 0, n * sizeof(float)); });
             }
+            std::copy(snap, snap + frames * 2, src.data());
             float vol = l->audio_volume;
-            for (size_t i = 0; i < frames * 2; ++i) src[i] *= vol;   // 音量
-            process_layer_effects(l.get(), src.data(), frames);      // 音频效果栈
+            for (size_t i = 0; i < frames * 2; ++i) src[i] *= vol;
+            process_layer_effects(l.get(), src.data(), frames);
 
             if (!l->is_3d) {
-                for (size_t i = 0; i < frames; ++i) {
-                    float sL = src[i * 2], sR = src[i * 2 + 1];
-                    dst[i * 2] += sL; dst[i * 2 + 1] += sR;
-                    peakL = std::max(peakL, std::fabs(sL));
-                    peakR = std::max(peakR, std::fabs(sR));
-                }
+                add_audio(src.data(), false, 0, 0, bt, peakL, peakR);
             } else {
                 XMVECTOR spos = l->geometry_center_with_parent(scene, z0);
                 XMVECTOR delta = spos - cam_pos;
@@ -570,17 +649,10 @@ void AudioMixer::mix_into(const Scene* scene, const SceneCollection* collection,
                 float angle = (pan + 1.0f) * (3.14159265f / 4.0f);
                 float lg = std::cosf(angle) * gain;
                 float rg = std::sinf(angle) * gain;
-                for (size_t i = 0; i < frames; ++i) {
-                    float mono = (src[i * 2] + src[i * 2 + 1]) * 0.5f;
-                    float sL = mono * lg, sR = mono * rg;
-                    dst[i * 2] += sL; dst[i * 2 + 1] += sR;
-                    peakL = std::max(peakL, std::fabs(sL));
-                    peakR = std::max(peakR, std::fabs(sR));
-                }
+                add_audio(src.data(), true, lg, rg, bt, peakL, peakR);
             }
         }
 
-        // 始终记录峰值并做平滑衰减（静音/不可见层自然衰减到 0）
         auto& p = levels_[l->id];
         p.first  = std::max(peakL, p.first * 0.85f);
         p.second = std::max(peakR, p.second * 0.85f);

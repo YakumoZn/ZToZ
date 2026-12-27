@@ -186,8 +186,7 @@ static Layer* pick_audio(Scene& scene, float cx, float cy, const SceneCamera& ca
 }
 
 // 2D 拖动吸附：返回吸附后的 x/y，并记录本帧参考线（画布坐标）
-static void snap_2d(Scene& scene, LayerId self_id, float& x, float& y, float w, float h, float cw, float ch) {
-    const float TH = 4.0f;   // 2D 吸附阈值（原 8.0f 减半）
+static void snap_2d(Scene& scene, LayerId self_id, float& x, float& y, float w, float h, float cw, float ch, float TH) {
     std::vector<float> vlines = {0.0f, cw * 0.5f, cw};
     std::vector<float> hlines = {0.0f, ch * 0.5f, ch};
     for (auto& o : scene.layers()) {
@@ -211,6 +210,77 @@ static void snap_2d(Scene& scene, LayerId self_id, float& x, float& y, float w, 
         }
     }
     if (found_y && std::fabs(best_dy) <= TH) { y += best_dy; g_snap_guides_y.push_back(guide_y); }
+}
+
+// ---- 2D 8 点缩放手柄 ----
+static const ImVec2 kHandleLocal[8] = {
+    ImVec2(-0.5f, -0.5f), ImVec2(0.5f, -0.5f), ImVec2(0.5f, 0.5f), ImVec2(-0.5f, 0.5f), // TL, TR, BR, BL
+    ImVec2(0.0f, -0.5f), ImVec2(0.5f, 0.0f), ImVec2(0.0f, 0.5f), ImVec2(-0.5f, 0.0f), // T, R, B, L
+};
+static const int kHandleDir[8][2] = {
+    {-1, -1}, {1, -1}, {1, 1}, {-1, 1},
+    {0, -1}, {1, 0}, {0, 1}, {-1, 0},
+};
+
+struct ResizeGesture {
+    bool active = false;
+    bool changed = false;
+    LayerId layer = 0;
+    int sx = 0, sy = 0;
+    float x0 = 0, y0 = 0, w0 = 0, h0 = 0;
+    float ux = 1, uy = 0, vx = 0, vy = 1;
+    float ax = 0, ay = 0;   // 对侧锚点（画布坐标）
+};
+static ResizeGesture g_rz;
+
+static void compute_resize_handles(Layer* l, const Scene* scene, float out[8][2]) {
+    for (int i = 0; i < 8; ++i) {
+        XMVECTOR p = XMVector3TransformCoord(XMVectorSet(kHandleLocal[i].x, kHandleLocal[i].y, 0, 1),
+                                             l->screen_matrix_with_parent(scene));
+        out[i][0] = XMVectorGetX(p);
+        out[i][1] = XMVectorGetY(p);
+    }
+}
+
+static int hit_resize_handle(const ImVec2& m, const ImVec2& img_min, const ImVec2& img_size,
+                             int canvas_w, int canvas_h, const float h[8][2], float r) {
+    for (int i = 0; i < 8; ++i) {
+        float sx = img_min.x + h[i][0] / canvas_w * img_size.x;
+        float sy = img_min.y + h[i][1] / canvas_h * img_size.y;
+        float dx = m.x - sx, dy = m.y - sy;
+        if (dx * dx + dy * dy <= r * r) return i;
+    }
+    return -1;
+}
+
+static ImGuiMouseCursor resize_cursor(int sx, int sy, float ux, float uy, float vx, float vy) {
+    float dx = (float)sx * ux + (float)sy * vx;
+    float dy = (float)sx * uy + (float)sy * vy;
+    float len = sqrtf(dx * dx + dy * dy);
+    if (len < 1e-6f) return ImGuiMouseCursor_ResizeAll;
+    dx /= len; dy /= len;
+    float ang = atan2f(dy, dx);
+    const float pi = 3.14159265358979323846f;
+    float a = fabsf(ang);
+    if (a < pi / 8.0f || a > 7.0f * pi / 8.0f) return ImGuiMouseCursor_ResizeEW;
+    if (a > 3.0f * pi / 8.0f && a < 5.0f * pi / 8.0f) return ImGuiMouseCursor_ResizeNS;
+    return (ang > 0.0f) ? ImGuiMouseCursor_ResizeNWSE : ImGuiMouseCursor_ResizeNESW;
+}
+
+static void start_resize(Layer* l, int h) {
+    g_rz.active = true;
+    g_rz.changed = false;
+    g_rz.layer = l->id;
+    g_rz.sx = kHandleDir[h][0];
+    g_rz.sy = kHandleDir[h][1];
+    g_rz.x0 = l->x; g_rz.y0 = l->y; g_rz.w0 = l->w; g_rz.h0 = l->h;
+    float cx0 = l->x + l->w * 0.5f, cy0 = l->y + l->h * 0.5f;
+    float th = XMConvertToRadians(l->rot_deg);
+    g_rz.ux = cosf(th); g_rz.uy = sinf(th);
+    g_rz.vx = -sinf(th); g_rz.vy = cosf(th);
+    g_rz.ax = cx0 - g_rz.sx * (g_rz.w0 * 0.5f) * g_rz.ux - g_rz.sy * (g_rz.h0 * 0.5f) * g_rz.vx;
+    g_rz.ay = cy0 - g_rz.sx * (g_rz.w0 * 0.5f) * g_rz.uy - g_rz.sy * (g_rz.h0 * 0.5f) * g_rz.vy;
+    g_resize_active = true;
 }
 
 void build_preview_panel(UIState& st, Scene& scene, CompositionCommandQueue& queue,
@@ -238,18 +308,33 @@ void build_preview_panel(UIState& st, Scene& scene, CompositionCommandQueue& que
         XMStoreFloat3(&wcam.up,       scene.camera.world_up(&scene, z0));
         wcam.parent_id = 0;
 
-        // 左键点选（WYSIWYG 命中测试）
+        // 计算当前选中 2D 图层的 8 个缩放手柄（画布坐标），供命中测试
+        float cur_handles[8][2];
+        int cur_handle_count = 0;
+        std::shared_ptr<Layer> sel_before = (st.selected != 0 && !st.camera_selected) ? scene.layer(st.selected) : nullptr;
+        if (sel_before && !sel_before->is_3d && !sel_before->locked && sel_before->visible &&
+            sel_before->w > 0.01f && sel_before->h > 0.01f && !g_rz.active) {
+            compute_resize_handles(sel_before.get(), &scene, cur_handles);
+            cur_handle_count = 8;
+        }
+
+        // 左键点选：缩放手柄优先级最高，其次 WYSIWYG 命中
         if (hovering && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
             ImVec2 m = ImGui::GetMousePos();
-            float cx = (m.x - img_min.x) / img_size.x * canvas_w;
-            float cy = (m.y - img_min.y) / img_size.y * canvas_h;
-            float ndc_x = (cx / canvas_w) * 2.0f - 1.0f;
-            float ndc_y = 1.0f - (cy / canvas_h) * 2.0f;
-            Layer* hit = pick_layer(scene, cx, cy, ndc_x, ndc_y, wcam, aspect, z0);
-            if (!hit) hit = pick_null(scene, cx, cy, wcam, aspect, z0, canvas_w, canvas_h);
-            if (!hit) hit = pick_audio(scene, cx, cy, wcam, aspect, z0, canvas_w, canvas_h);
-            if (hit) { st.selected = hit->id; st.camera_selected = false; g_drag_layer = hit->id; g_drag_has_prev = false; }
-            else { st.selected = 0; st.camera_selected = false; g_drag_layer = 0; }
+            int hh = cur_handle_count > 0 ? hit_resize_handle(m, img_min, img_size, canvas_w, canvas_h, cur_handles, 7.5f) : -1;
+            if (hh >= 0) {
+                start_resize(sel_before.get(), hh);
+            } else {
+                float cx = (m.x - img_min.x) / img_size.x * canvas_w;
+                float cy = (m.y - img_min.y) / img_size.y * canvas_h;
+                float ndc_x = (cx / canvas_w) * 2.0f - 1.0f;
+                float ndc_y = 1.0f - (cy / canvas_h) * 2.0f;
+                Layer* hit = pick_layer(scene, cx, cy, ndc_x, ndc_y, wcam, aspect, z0);
+                if (!hit) hit = pick_null(scene, cx, cy, wcam, aspect, z0, canvas_w, canvas_h);
+                if (!hit) hit = pick_audio(scene, cx, cy, wcam, aspect, z0, canvas_w, canvas_h);
+                if (hit) { st.selected = hit->id; st.camera_selected = false; g_drag_layer = hit->id; g_drag_has_prev = false; }
+                else { st.selected = 0; st.camera_selected = false; g_drag_layer = 0; }
+            }
         }
 
         // 左键拖拽移动图层
@@ -265,7 +350,7 @@ void build_preview_panel(UIState& st, Scene& scene, CompositionCommandQueue& que
                     float ny = l->y + d.y * scy;
                     g_snap_guides_x.clear(); g_snap_guides_y.clear();
                     if (settings.snap_2d && !ImGui::GetIO().KeyAlt) {
-                        snap_2d(scene, l->id, nx, ny, l->w, l->h, (float)canvas_w, (float)canvas_h);
+                        snap_2d(scene, l->id, nx, ny, l->w, l->h, (float)canvas_w, (float)canvas_h, settings.snap_distance_px);
                     }
                     CompositionCommand c; c.type = CompositionCommand::Type::Set2D; c.layer = l->id;
                     c.x = nx; c.y = ny;
@@ -294,7 +379,56 @@ void build_preview_panel(UIState& st, Scene& scene, CompositionCommandQueue& que
                 }
             }
         }
-        if (ImGui::IsMouseReleased(ImGuiMouseButton_Left)) { g_drag_layer = 0; g_drag_has_prev = false; g_snap_guides_x.clear(); g_snap_guides_y.clear(); }
+        if (ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
+            if (g_rz.active) { g_rz.active = false; g_resize_active = false; }
+            g_drag_layer = 0; g_drag_has_prev = false; g_snap_guides_x.clear(); g_snap_guides_y.clear();
+        }
+
+        // ---- 2D 8 点缩放手柄拖拽（优先级高于移动；g_drag_layer 保持 0）----
+        if (g_rz.active && hovering && ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
+            auto l = scene.layer(g_rz.layer);
+            if (l) {
+                ImVec2 m = ImGui::GetMousePos();
+                float mx = (m.x - img_min.x) / img_size.x * canvas_w;
+                float my = (m.y - img_min.y) / img_size.y * canvas_h;
+                float rx = (mx - g_rz.ax) * g_rz.ux + (my - g_rz.ay) * g_rz.uy;
+                float ry = (mx - g_rz.ax) * g_rz.vx + (my - g_rz.ay) * g_rz.vy;
+                const float kMin = 8.0f;
+                float new_w = g_rz.w0, new_h = g_rz.h0;
+                if (g_rz.sx != 0) { float v = (float)g_rz.sx * rx; new_w = v > kMin ? v : kMin; }
+                if (g_rz.sy != 0) { float v = (float)g_rz.sy * ry; new_h = v > kMin ? v : kMin; }
+                // 等比修饰：仅四角手柄生效（lock_aspect ^ Shift）
+                bool keep_aspect = st.lock_aspect ^ ImGui::GetIO().KeyShift;
+                if (keep_aspect && g_rz.sx != 0 && g_rz.sy != 0 && g_rz.h0 > 0.001f) {
+                    float s = (new_w / g_rz.w0) > (new_h / g_rz.h0) ? (new_w / g_rz.w0) : (new_h / g_rz.h0);
+                    if (s * g_rz.w0 < kMin) s = kMin / g_rz.w0;
+                    if (s * g_rz.h0 < kMin) s = kMin / g_rz.h0;
+                    new_w = s * g_rz.w0;
+                    new_h = s * g_rz.h0;
+                }
+                float ncx = g_rz.ax + g_rz.sx * (new_w * 0.5f) * g_rz.ux + g_rz.sy * (new_h * 0.5f) * g_rz.vx;
+                float ncy = g_rz.ay + g_rz.sx * (new_w * 0.5f) * g_rz.uy + g_rz.sy * (new_h * 0.5f) * g_rz.vy;
+                float nx = ncx - new_w * 0.5f;
+                float ny = ncy - new_h * 0.5f;
+                CompositionCommand c; c.type = CompositionCommand::Type::Set2D; c.layer = g_rz.layer;
+                c.x = nx; c.y = ny; c.w = new_w; c.h = new_h; c.rot = l->rot_deg;
+                queue.push(c);
+                g_rz.changed = true;
+            }
+        }
+
+        // Esc 取消缩放：还原初始 x/y/w/h（手势已开，不再额外压栈）
+        if (g_rz.active && ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+            if (g_rz.changed) {
+                auto l = scene.layer(g_rz.layer);
+                if (l) {
+                    CompositionCommand c; c.type = CompositionCommand::Type::Set2D; c.layer = g_rz.layer;
+                    c.x = g_rz.x0; c.y = g_rz.y0; c.w = g_rz.w0; c.h = g_rz.h0; c.rot = l->rot_deg;
+                    queue.push(c);
+                }
+            }
+            g_rz.active = false; g_resize_active = false;
+        }
 
         // 吸附参考线（仅 UI 覆盖层）
         ImDrawList* sdl = ImGui::GetWindowDrawList();
@@ -318,6 +452,31 @@ void build_preview_panel(UIState& st, Scene& scene, CompositionCommandQueue& que
                         draw_audio_marker(l.get(), &scene, wcam, aspect, z0, img_min, img_size, canvas_w, canvas_h);
                 } else {
                     draw_layer_outline(l.get(), &scene, wcam, aspect, z0, img_min, img_size, canvas_w, canvas_h);
+                    // 8 点缩放手柄（可见、非 3D、非锁定、有效宽高的 2D 图层）
+                    if (!l->is_3d && !l->locked && l->w > 0.01f && l->h > 0.01f) {
+                        float hs[8][2];
+                        compute_resize_handles(l.get(), &scene, hs);
+                        ImDrawList* dl = ImGui::GetWindowDrawList();
+                        ImVec2 m = ImGui::GetMousePos();
+                        int hover_h = -1;
+                        for (int i = 0; i < 8; ++i) {
+                            ImVec2 p(img_min.x + hs[i][0] / canvas_w * img_size.x,
+                                     img_min.y + hs[i][1] / canvas_h * img_size.y);
+                            dl->AddRectFilled(ImVec2(p.x - 4.0f, p.y - 4.0f), ImVec2(p.x + 4.0f, p.y + 4.0f),
+                                              IM_COL32(255, 200, 40, 255));
+                            dl->AddRect(ImVec2(p.x - 4.0f, p.y - 4.0f), ImVec2(p.x + 4.0f, p.y + 4.0f),
+                                        IM_COL32(20, 20, 20, 255), 1.0f);
+                            float dx = m.x - p.x, dy = m.y - p.y;
+                            if (dx * dx + dy * dy <= 7.5f * 7.5f) hover_h = i;
+                        }
+                        int sxx = 0, syy = 0;
+                        if (g_rz.active && g_rz.layer == l->id) { sxx = g_rz.sx; syy = g_rz.sy; }
+                        else if (hover_h >= 0) { sxx = kHandleDir[hover_h][0]; syy = kHandleDir[hover_h][1]; }
+                        if (sxx != 0 || syy != 0) {
+                            float th = XMConvertToRadians(l->rot_deg);
+                            ImGui::SetMouseCursor(resize_cursor(sxx, syy, cosf(th), sinf(th), -sinf(th), cosf(th)));
+                        }
+                    }
                 }
             }
         }

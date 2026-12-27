@@ -148,10 +148,47 @@ bool MfRecorder::build_sink_writer(const wchar_t* path, bool hw, bool* hw_used) 
     IMFMediaType* audio_out = audio_on_ ? make_audio_out(audio_bitrate_) : nullptr;
 
     bool ok = false;
+    HRESULT hr = S_OK;
+
+    // 多音轨：fMP4 sink 仅支持 1 视频 + 1 音频，改用常规 SinkWriterFromURL 创建 3 条 AAC 音轨
+    if (multitrack_ && audio_on_) {
+        IMFSinkWriter* writer = nullptr;
+        hr = MFCreateSinkWriterFromURL(path, nullptr, attrs, &writer);
+        if (SUCCEEDED(hr) && writer) {
+            DWORD vs = 0, as0 = 0, as1 = 0, as2 = 0;
+            hr = writer->AddStream(video_out, &vs);
+            if (SUCCEEDED(hr)) hr = writer->AddStream(audio_out, &as0);
+            if (SUCCEEDED(hr)) hr = writer->AddStream(audio_out, &as1);
+            if (SUCCEEDED(hr)) hr = writer->AddStream(audio_out, &as2);
+            if (SUCCEEDED(hr)) {
+                IMFMediaType* vin = make_video_in(width_, height_, (UINT)fps_);
+                IMFMediaType* ain = make_audio_in();
+                hr = writer->SetInputMediaType(vs, vin, nullptr);
+                if (SUCCEEDED(hr)) hr = writer->SetInputMediaType(as0, ain, nullptr);
+                if (SUCCEEDED(hr)) hr = writer->SetInputMediaType(as1, ain, nullptr);
+                if (SUCCEEDED(hr)) hr = writer->SetInputMediaType(as2, ain, nullptr);
+                if (SUCCEEDED(hr)) hr = writer->BeginWriting();
+                if (SUCCEEDED(hr)) {
+                    writer_ = writer; sink_is_fmp4_ = false;
+                    video_stream_ = vs; audio_stream_ = as0; desktop_stream_ = as1; mic_stream_ = as2;
+                    ok = true;
+                    std::printf("[mf] audio tracks=%d\n", 3);
+                } else { writer->Release(); }
+                vin->Release(); ain->Release();
+            } else {
+                writer->Release();
+                std::printf("[mf] multitrack AddStream failed hr=0x%08X, falling back to single track\n", (unsigned)hr);
+            }
+        } else {
+            if (writer) writer->Release();
+            std::printf("[mf] multitrack SinkWriterFromURL failed hr=0x%08X, falling back to single track\n", (unsigned)hr);
+        }
+        if (!ok) multitrack_ = false;   // 优雅降级单轨主混音
+    }
 
     // 1) 分片 MP4（防崩丢档）：流下标固定 0/1
     IMFByteStream* bs = nullptr;
-    HRESULT hr = MFCreateFile(MF_ACCESSMODE_READWRITE, MF_OPENMODE_DELETE_IF_EXIST, MF_FILEFLAGS_NONE, path, &bs);
+    hr = MFCreateFile(MF_ACCESSMODE_READWRITE, MF_OPENMODE_DELETE_IF_EXIST, MF_FILEFLAGS_NONE, path, &bs);
     if (SUCCEEDED(hr) && bs) {
         IMFMediaSink* sink = nullptr;
         hr = MFCreateFMPEG4MediaSink(bs, video_out, audio_out, &sink);
@@ -230,6 +267,7 @@ bool MfRecorder::start(const wchar_t* path, const AppSettings& eff) {
     video_bitrate_ = eff.record_video_bitrate_kbps > 0 ? eff.record_video_bitrate_kbps : 8000;
     audio_bitrate_ = eff.audio_bitrate_kbps > 0 ? eff.audio_bitrate_kbps : 192;
     audio_on_ = eff.enable_audio_recording;
+    multitrack_ = audio_on_ && eff.record_multitrack_audio;
 
     // 硬件优先，失败回退软件
     bool hw_used = false;
@@ -261,6 +299,18 @@ bool MfRecorder::start(const wchar_t* path, const AppSettings& eff) {
     audio_samples_written_ = 0;
     last_error_.clear();
 
+    // 哨兵：fMP4 录制写入当前路径，崩溃后启动自检修复未封口文件
+    if (sink_is_fmp4_) {
+        std::wstring sent = exe_dir() + L"\\.z2z_rec_active";
+        std::string utf8 = utf8_from_wide(p);
+        FILE* sf = nullptr;
+        if (_wfopen_s(&sf, sent.c_str(), L"wb") == 0 && sf) {
+            fwrite(utf8.data(), 1, utf8.size(), sf);
+            fflush(sf);
+            fclose(sf);
+        }
+    }
+
     running_ = true;
     writer_thread_ = std::thread(&MfRecorder::writer_loop, this);
     std::printf("[mf] recording started: sink=%s enc=%s %dx%d@%d %dkbps\n",
@@ -278,6 +328,8 @@ void MfRecorder::stop() {
     { std::lock_guard<std::mutex> lk(vq_mtx_); video_q_.clear(); }
     { std::lock_guard<std::mutex> lk(aq_mtx_); audio_q_.clear(); }
     started_ = false;
+    // 正常封口后清除哨兵
+    DeleteFileW((exe_dir() + L"\\.z2z_rec_active").c_str());
     std::printf("[mf] recording stopped (%llu frames)\n", (unsigned long long)frames_written_.load());
 }
 
@@ -342,16 +394,25 @@ void MfRecorder::capture_frame(ID3D11DeviceContext* ctx, ID3D11Texture2D* scene_
     if (next_capture_ < now) next_capture_ = now + frame_dt;
 }
 
-void MfRecorder::push_audio(const float* samples, size_t frames) {
+void MfRecorder::push_audio(const float* mix, const float* desktop, const float* mic, size_t frames) {
     if (!started_ || paused_ || !audio_on_) return;
-    if (frames == 0) return;
+    if (frames == 0 || !mix) return;
     MfAudioChunk a;
-    a.samples16.resize(frames * 2);
-    for (size_t i = 0; i < frames * 2; ++i) {
-        float v = samples[i];
-        if (v < -1.0f) v = -1.0f; else if (v > 1.0f) v = 1.0f;
-        a.samples16[i] = (int16_t)(v * 32767.0f);
-    }
+    auto cvt = [&](const float* src, std::vector<int16_t>& dst) {
+        dst.resize(frames * 2);
+        if (src) {
+            for (size_t i = 0; i < frames * 2; ++i) {
+                float v = src[i];
+                if (!(v == v)) v = 0.0f;   // NaN/Inf → 0，杜绝整型回绕
+                if (v < -1.0f) v = -1.0f; else if (v > 1.0f) v = 1.0f;
+                dst[i] = (int16_t)(v * 32767.0f);
+            }
+        } else {
+            std::fill(dst.begin(), dst.end(), 0);   // 无音源补零
+        }
+    };
+    cvt(mix, a.samples16);
+    if (multitrack_) { cvt(desktop, a.desktop16); cvt(mic, a.mic16); }
     try_push_audio(std::move(a));
 }
 
@@ -399,26 +460,37 @@ void MfRecorder::write_video(MfFrame& f) {
 
 void MfRecorder::write_audio(MfAudioChunk& a) {
     if (!writer_ || a.samples16.empty()) return;
-    const size_t bytes = a.samples16.size() * sizeof(int16_t);
-    IMFMediaBuffer* buf = nullptr;
-    MFCreateMemoryBuffer((DWORD)bytes, &buf);
-    BYTE* p = nullptr;
-    if (SUCCEEDED(buf->Lock(&p, nullptr, nullptr))) {
-        std::memcpy(p, a.samples16.data(), bytes);
-        buf->Unlock();
+    const size_t frames = a.samples16.size() / 2;
+    const LONGLONG pts = audio_samples_written_ * 10000000LL / 48000;  // 连续采样数时间戳
+    const LONGLONG dur = (LONGLONG)(frames * 10000000LL / 48000);
+
+    auto write_track = [&](DWORD stream, const std::vector<int16_t>& s16) {
+        const size_t bytes = s16.size() * sizeof(int16_t);
+        if (bytes == 0) return;
+        IMFMediaBuffer* buf = nullptr;
+        MFCreateMemoryBuffer((DWORD)bytes, &buf);
+        BYTE* p = nullptr;
+        if (SUCCEEDED(buf->Lock(&p, nullptr, nullptr))) {
+            std::memcpy(p, s16.data(), bytes);
+            buf->Unlock();
+        }
+        buf->SetCurrentLength((DWORD)bytes);
+        IMFSample* sample = nullptr;
+        MFCreateSample(&sample);
+        sample->AddBuffer(buf);
+        buf->Release();
+        sample->SetSampleTime(pts);
+        sample->SetSampleDuration(dur);
+        writer_->WriteSample(stream, sample);
+        sample->Release();
+    };
+
+    write_track(audio_stream_, a.samples16);   // 音轨 1：主混音
+    if (multitrack_) {
+        write_track(desktop_stream_, a.desktop16);   // 音轨 2：桌面（同帧同步写，无源时 desktop16 已补零）
+        write_track(mic_stream_, a.mic16);           // 音轨 3：麦克风
     }
-    buf->SetCurrentLength((DWORD)bytes);
-    IMFSample* sample = nullptr;
-    MFCreateSample(&sample);
-    sample->AddBuffer(buf);
-    buf->Release();
-    const size_t af = a.samples16.size() / 2;
-    const LONGLONG pts = audio_samples_written_ * 10000000LL / 48000;  // 连续采样数时间戳，防帧率抖动爆音
-    sample->SetSampleTime(pts);
-    sample->SetSampleDuration((LONGLONG)(af * 10000000LL / 48000));
-    writer_->WriteSample(audio_stream_, sample);
-    sample->Release();
-    audio_samples_written_ += (LONGLONG)af;
+    audio_samples_written_ += (LONGLONG)frames;
 }
 
 bool MfRecorder::try_push_video(MfFrame&& f) {

@@ -6,6 +6,7 @@
 #include "output.h"
 #include "vcam_output.h"
 #include "streamer.h"
+#include "replay_buffer.h"
 #include "window_capture.h"
 #include "i18n.h"
 #include "ffmpeg_installer.h"
@@ -36,6 +37,7 @@ ID3D11DeviceContext* g_ctx = nullptr;
 LayerId g_drag_layer = 0;
 bool g_drag_has_prev = false;
 DirectX::XMFLOAT3 g_drag_prev_world{0, 0, 0};
+bool g_resize_active = false;
 std::wstring g_last_project_path;
 bool g_cam_drag = false;
 std::vector<float> g_snap_guides_x, g_snap_guides_y;
@@ -367,7 +369,7 @@ void ui_action_toggle_stream(UIState& st, AppSettings& settings, Streamer& strea
 }
 
 // ---- Controls ----
-void build_controls_panel(Recorder& recorder, VcamOutput& vcam, Streamer& streamer,
+void build_controls_panel(Recorder& recorder, VcamOutput& vcam, Streamer& streamer, ReplayBuffer& replay,
                           AppSettings& settings, UIState& st,
                           ID3D11Texture2D* scene_tex, const Scene* scene, int canvas_w, int canvas_h) {
     ImGui::Begin(win_title("panel.controls", "PanelControls").c_str(), &st.show_controls);
@@ -454,13 +456,44 @@ void build_controls_panel(Recorder& recorder, VcamOutput& vcam, Streamer& stream
     // 截屏
     if (ImGui::Button(tr("rec.screenshot"), ImVec2(-1.0f, 0.0f))) ui_action_screenshot(st, settings, scene_tex, canvas_w, canvas_h);
 
+    // 回放缓冲（仅启用时显示）
+    if (settings.replay_buffer_enabled) {
+        if (replay.running()) {
+            const bool is_saving = replay.saving();   // 缓存一次，避免 Begin/End 不平衡触发断言
+            float rw = ImGui::GetContentRegionAvail().x * 0.5f - ImGui::GetStyle().ItemSpacing.x * 0.5f;
+            if (ImGui::Button(tr("replay.stop"), ImVec2(rw, 0.0f))) replay.stop();
+            ImGui::SameLine();
+            if (is_saving) ImGui::BeginDisabled();
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.55f, 0.30f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.26f, 0.70f, 0.40f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.14f, 0.45f, 0.25f, 1.0f));
+            if (ImGui::Button(tr("replay.save"), ImVec2(rw, 0.0f))) replay.save_replay();
+            ImGui::PopStyleColor(3);
+            if (is_saving) ImGui::EndDisabled();
+        } else {
+            if (ImGui::Button(tr("replay.start"), ImVec2(-1.0f, 0.0f))) {
+                AppSettings eff = settings;
+                if (settings.follow_scene_resolution && scene) {
+                    eff.canvas_width = scene->width;
+                    eff.canvas_height = scene->height;
+                    eff.fps = scene->fps;
+                }
+                if (!replay.start(eff)) {
+                    snprintf(st.status_msg, sizeof(st.status_msg), "%s", tr("replay.err_start"));
+                    st.status_msg_until = ImGui::GetTime() + 4.0;
+                }
+            }
+        }
+    }
+
     ImGui::Separator();
 
     if (ImGui::Button(tr("menu.open_recordings"), ImVec2(-1.0f, 0.0f))) {
         std::wstring dir = recordings_dir(settings);
         HINSTANCE r = ShellExecuteW(nullptr, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         if ((INT_PTR)r <= 32) std::printf("[ui] open recordings failed (%ld), path: %ls\n", (long)(INT_PTR)r, dir.c_str());
-    }    if (ImGui::Button(tr("menu.settings"), ImVec2(-1.0f, 0.0f))) {
+    }
+    if (ImGui::Button(tr("menu.settings"), ImVec2(-1.0f, 0.0f))) {
         st.settings_backup = settings;
         st.show_settings = true;
     }
@@ -571,8 +604,8 @@ static void build_menu_bar(UIState& st, SceneCollection& collection, Composition
 
 // ---- 状态栏 ----
 static void build_status_bar(const SceneCollection& collection, const Recorder& recorder,
-                             const VcamOutput& vcam, const Streamer& streamer,
-                             UIState& st, int canvas_w, int canvas_h, int canvas_fps) {
+                             const VcamOutput& vcam, const Streamer& streamer, const ReplayBuffer& replay,
+                             bool replay_enabled, UIState& st, int canvas_w, int canvas_h, int canvas_fps) {
     const float status_h = 28.0f;
     ImGuiViewport* vp = ImGui::GetMainViewport();
     ImGuiWindowFlags sb_flags = ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings;
@@ -624,6 +657,13 @@ static void build_status_bar(const SceneCollection& collection, const Recorder& 
         else
             ImGui::TextDisabled("VCAM");
         ImGui::SameLine();
+        if (replay_enabled) {
+            if (replay.running())
+                ImGui::TextColored(ImVec4(0.35f, 0.75f, 1.0f, 1.0f), "REPLAY");
+            else
+                ImGui::TextDisabled("REPLAY");
+            ImGui::SameLine();
+        }
         {
             StreamState ss = streamer.state();
             if (ss == StreamState::Live) {
@@ -1019,6 +1059,7 @@ void ui_build(UIState& st, SceneCollection& collection, CompositionCommandQueue&
               Recorder& recorder,
               VcamOutput& vcam,
               Streamer& streamer,
+              ReplayBuffer& replay,
               ID3D11ShaderResourceView* scene_srv,
               ID3D11Texture2D* scene_tex,
               int canvas_w, int canvas_h, int canvas_fps,
@@ -1061,11 +1102,15 @@ void ui_build(UIState& st, SceneCollection& collection, CompositionCommandQueue&
     if (st.show_layers) build_layers_panel(st, *scene, collection, queue, source_list, registry, textures);
     if (st.show_properties) build_properties_panel(st, *scene, collection, queue, source_list, mixer, canvas_w, canvas_h);
     if (st.show_mixer) build_mixer_panel(st, *scene, queue, mixer);
-    if (st.show_controls) build_controls_panel(recorder, vcam, streamer, settings, st, scene_tex, scene, canvas_w, canvas_h);
+    if (st.show_controls) build_controls_panel(recorder, vcam, streamer, replay, settings, st, scene_tex, scene, canvas_w, canvas_h);
 
     // ---- 底部状态栏（ViewportSideBar：固定于主视口底边）----
     if (st.show_status_bar) {
-        build_status_bar(collection, recorder, vcam, streamer, st, canvas_w, canvas_h, canvas_fps);
+        if (replay.take_saved_notice()) {
+            snprintf(st.status_msg, sizeof(st.status_msg), "%s", tr("replay.saved"));
+            st.status_msg_until = ImGui::GetTime() + 3.0;
+        }
+        build_status_bar(collection, recorder, vcam, streamer, replay, settings.replay_buffer_enabled, st, canvas_w, canvas_h, canvas_fps);
     }
 
     if (st.show_window_picker) {
@@ -1102,7 +1147,7 @@ void ui_build(UIState& st, SceneCollection& collection, CompositionCommandQueue&
     handle_eyedropper(st, collection, queue);
 
     // 显式手势状态：任一 ImGui 控件激活、视口左键拖拽、或右键拖摄像机
-    st.ui_gesture_active = ImGui::IsAnyItemActive() || g_drag_layer != 0 || g_cam_drag;
+    st.ui_gesture_active = ImGui::IsAnyItemActive() || g_drag_layer != 0 || g_cam_drag || g_resize_active;
 }
 
 } // namespace z2z

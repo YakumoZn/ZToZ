@@ -18,6 +18,7 @@ namespace z2z {
 class Recorder;
 class VcamOutput;
 class Streamer;
+class ReplayBuffer;
 
 struct UIState {
     LayerId selected = 0;          // 0 = 无选中图层
@@ -129,6 +130,7 @@ void ui_build(UIState& st, SceneCollection& collection, CompositionCommandQueue&
               Recorder& recorder,
               VcamOutput& vcam,
               Streamer& streamer,
+              ReplayBuffer& replay,
               ID3D11ShaderResourceView* scene_srv,
               ID3D11Texture2D* scene_tex,
               int canvas_w, int canvas_h, int canvas_fps,
