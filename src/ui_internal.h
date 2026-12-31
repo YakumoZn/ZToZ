@@ -74,4 +74,8 @@ void build_settings_modal(UIState& st, AppSettings& settings, Recorder& recorder
                           const Scene* scene, const std::shared_ptr<UpdateInfo>& update_info);
 void build_update_modal(UIState& st, AppSettings& settings, const std::shared_ptr<UpdateInfo>& update_info);
 
+// 5A 吸管取色统一处理：悬停只更新预览色，左键确认才入命令队列，右键/Esc/失焦安全取消。
+// 返回 true 表示本帧消费了鼠标操作/取消事件（用于阻止预览区点选、拖拽、右键运镜穿透）。
+bool ui_process_chroma_eyedropper(UIState& st, Scene& scene, CompositionCommandQueue& queue, bool allow_confirm);
+
 } // namespace z2z

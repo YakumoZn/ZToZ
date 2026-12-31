@@ -42,21 +42,40 @@ struct AudioCompressorHandler : IEffectHandler {
     }
 
     void process_audio(const LayerEffect& fx, float* s, int frames, int sr, AudioEffectDspState& st) const override {
+        if (!s || frames <= 0 || sr <= 0) return;
         const CompressorEffectParams& p = fx.compressor;
-        float attack_coef = std::exp(-1.0f / (0.001f * p.attack_ms * (float)sr));
-        float release_coef = std::exp(-1.0f / (0.001f * p.release_ms * (float)sr));
-        float out_gain = std::pow(10.0f, p.output_gain_db / 20.0f);
-        float ratio = std::max(1.0f, p.ratio);
+        auto finite_or = [](float v, float def) { return std::isfinite(v) ? v : def; };
+        const float threshold_db = std::clamp(finite_or(p.threshold_db, -18.0f), -60.0f, 0.0f);
+        const float ratio = std::clamp(finite_or(p.ratio, 4.0f), 1.0f, 32.0f);
+        const float attack_ms = std::clamp(finite_or(p.attack_ms, 6.0f), 0.0f, 200.0f);
+        const float release_ms = std::clamp(finite_or(p.release_ms, 60.0f), 0.0f, 2000.0f);
+        const float output_db = std::clamp(finite_or(p.output_gain_db, 0.0f), -30.0f, 30.0f);
+        auto env_coef = [sr](float ms) -> float {
+            if (ms <= 0.0f) return 0.0f;   // 0ms = 立即响应，避免 1/0
+            return std::exp(-1.0f / (0.001f * ms * (float)sr));
+        };
+        const float attack_coef = env_coef(attack_ms);
+        const float release_coef = env_coef(release_ms);
+        const float out_gain = std::pow(10.0f, output_db / 20.0f);
+        if (!std::isfinite(st.comp_env_db)) st.comp_env_db = 0.0f;
         for (int i = 0; i < frames; ++i) {
-            float peak = std::max(std::fabs(s[i * 2]), std::fabs(s[i * 2 + 1]));
+            float& l = s[i * 2];
+            float& r = s[i * 2 + 1];
+            if (!std::isfinite(l)) l = 0.0f;
+            if (!std::isfinite(r)) r = 0.0f;
+            float peak = std::max(std::fabs(l), std::fabs(r));
             float db = 20.0f * std::log10(peak + 1e-9f);
-            float over = db - p.threshold_db;
+            float over = db - threshold_db;
             float target_db = (over <= 0.0f) ? 0.0f : over * (1.0f / ratio - 1.0f);
+            if (!std::isfinite(target_db)) target_db = 0.0f;
             float coef = (target_db < st.comp_env_db) ? attack_coef : release_coef;
             st.comp_env_db = target_db + (st.comp_env_db - target_db) * coef;
+            if (!std::isfinite(st.comp_env_db)) st.comp_env_db = target_db;
             float gr = std::pow(10.0f, st.comp_env_db / 20.0f);
-            s[i * 2] = s[i * 2] * gr * out_gain;
-            s[i * 2 + 1] = s[i * 2 + 1] * gr * out_gain;
+            l = l * gr * out_gain;
+            r = r * gr * out_gain;
+            if (!std::isfinite(l)) l = 0.0f;
+            if (!std::isfinite(r)) r = 0.0f;
         }
     }
 

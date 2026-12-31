@@ -56,8 +56,11 @@ bool Streamer::start(const AppSettings& settings, const Scene* scene) {
     }
 
     int w = 1280, h = 720, fps = 30;
-    if (scene && scene->width > 0 && scene->height > 0) { w = scene->width; h = scene->height; fps = scene->fps; }
-    else { w = settings.canvas_width; h = settings.canvas_height; fps = settings.fps; }
+    if (scene && settings.follow_scene_resolution && scene->width > 0 && scene->height > 0) {
+        w = scene->width; h = scene->height; fps = scene->fps;
+    } else {
+        w = settings.canvas_width; h = settings.canvas_height; fps = settings.fps;
+    }
     w &= ~1; h &= ~1;
     if (w < 2) w = 2; if (h < 2) h = 2;
     if (fps <= 0) fps = 30;
@@ -170,9 +173,15 @@ bool Streamer::start(const AppSettings& settings, const Scene* scene) {
     start_time_ = std::chrono::steady_clock::now();
     next_capture_ = start_time_;
 
-    video_thread_ = std::thread(&Streamer::writer_loop, this);
-    if (audio_on) audio_thread_ = std::thread(&Streamer::audio_writer_loop, this);
-    monitor_thread_ = std::thread(&Streamer::monitor_loop, this);
+    try {
+        video_thread_ = std::thread(&Streamer::writer_loop, this);
+        if (audio_on) audio_thread_ = std::thread(&Streamer::audio_writer_loop, this);
+        monitor_thread_ = std::thread(&Streamer::monitor_loop, this);
+    } catch (...) {
+        last_error_ = "failed to start stream threads";
+        stop();
+        return false;
+    }
 
     std::printf("[stream] streaming to %s (%dx%d@%d, %s, %dkbps, audio=%d)\n",
                 masked_url(url).c_str(), w, h, fps, enc.c_str(), vk, audio_on ? 1 : 0);
@@ -268,9 +277,14 @@ void Streamer::capture_frame(ID3D11DeviceContext* ctx, ID3D11Texture2D* scene_te
     auto now = std::chrono::steady_clock::now();
     if (now < next_capture_) return;   // 定频节拍，避免高刷屏撑爆推流
 
-    const UINT cw = (UINT)w, ch = (UINT)h;
-    if (cw == 0 || ch == 0) return;
-    if (cw != sw_ || ch != sh_) {
+    if (w <= 0 || h <= 0) return;
+    D3D11_TEXTURE2D_DESC sd{};
+    scene_tex->GetDesc(&sd);
+    const UINT cw = sd.Width, ch = sd.Height;
+    if (cw == 0 || ch == 0 || sd.Format != DXGI_FORMAT_R8G8B8A8_UNORM) return;
+    // 推流 FFmpeg 的 -s 首帧后固定：只允许初次按 scene_tex 实际尺寸建立 staging，之后尺寸变化安全跳过，绝不重建喂错尺寸。
+    if (sw_ == 0) {
+        if (!dev_ || cw != (UINT)w || ch != (UINT)h) return;
         for (int i = 0; i < 2; ++i) { if (staging_[i]) { staging_[i]->Release(); staging_[i] = nullptr; } }
         D3D11_TEXTURE2D_DESC td{};
         td.Width = cw; td.Height = ch; td.MipLevels = 1; td.ArraySize = 1;
@@ -279,7 +293,13 @@ void Streamer::capture_frame(ID3D11DeviceContext* ctx, ID3D11Texture2D* scene_te
         td.Usage = D3D11_USAGE_STAGING;
         td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
         for (int i = 0; i < 2; ++i) dev_->CreateTexture2D(&td, nullptr, &staging_[i]);
+        if (!staging_[0] || !staging_[1]) {
+            for (int i = 0; i < 2; ++i) { if (staging_[i]) { staging_[i]->Release(); staging_[i] = nullptr; } }
+            return;
+        }
         sw_ = cw; sh_ = ch;
+    } else if (cw != sw_ || ch != sh_) {
+        return;   // 运行中画布尺寸变化：不重建 staging，跳过直到推流重启
     }
 
     const int prev = 1 - cur_;

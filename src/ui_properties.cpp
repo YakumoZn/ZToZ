@@ -1,4 +1,5 @@
 #include "ui_internal.h"
+#include "compositor.h"
 #include "media_source.h"
 #include "browser_source.h"
 #include "browser_installer.h"
@@ -381,7 +382,8 @@ static void build_camera_panel(Layer* l, CompositionCommandQueue& queue) {
         if (s_modes[i].width == p.width && s_modes[i].height == p.height && s_modes[i].fps == p.fps) { mode_idx = i; break; }
     char mode_buf[64];
     snprintf(mode_buf, sizeof(mode_buf), "%dx%d @ %dfps", p.width, p.height, p.fps);
-    if (s_devs.empty()) ImGui::BeginDisabled();   // 无设备时禁用模式下拉，避免乱选无效参数
+    const bool no_cam_device = s_devs.empty();   // BeginDisabled/EndDisabled 必须读取同一快照
+    if (no_cam_device) ImGui::BeginDisabled();
     if (ImGui::BeginCombo(tr("camera.mode"), mode_buf)) {
         for (int i = 0; i < (int)s_modes.size(); ++i) {
             char b[64];
@@ -393,7 +395,7 @@ static void build_camera_panel(Layer* l, CompositionCommandQueue& queue) {
         }
         ImGui::EndCombo();
     }
-    if (s_devs.empty()) ImGui::EndDisabled();
+    if (no_cam_device) ImGui::EndDisabled();
 
     if (ImGui::Checkbox(tr("camera.mirror"), &p.mirror_x)) changed = true;
 
@@ -574,7 +576,7 @@ static const char* incompatible_reason(const IEffectHandler* h, const Layer* l) 
     return "effect.reason_visual";
 }
 
-static void build_effect_stack(UIState& st, Layer* l, CompositionCommandQueue& queue) {
+static void build_effect_stack(UIState& st, Layer* l, CompositionCommandQueue& queue, SceneId scene_id) {
     EffectUiContext ctx;
     ctx.prop_cell = [](const char* label) { prop_cell(label); };
     ctx.commit = [&](const LayerEffect& fx) {
@@ -584,10 +586,20 @@ static void build_effect_stack(UIState& st, Layer* l, CompositionCommandQueue& q
         queue.push(c);
     };
     ctx.start_eyedropper = [&](const LayerEffect& fx) {
-        st.eyedropper_active = true; st.eyedropper_layer = l->id; st.eyedropper_effect = fx.instance_id;
-        st.eyedropper_orig[0] = fx.chroma_key.key_color[0]; st.eyedropper_orig[1] = fx.chroma_key.key_color[1]; st.eyedropper_orig[2] = fx.chroma_key.key_color[2];
-        st.eyedropper_cur[0] = fx.chroma_key.key_color[0]; st.eyedropper_cur[1] = fx.chroma_key.key_color[1]; st.eyedropper_cur[2] = fx.chroma_key.key_color[2];
-        st.eyedropper_skip_click = true;
+        // 5A：取色状态统一在 allowed 面板中处理。
+        st.chroma_pick_active = true;
+        st.chroma_pick_layer = l->id;
+        st.chroma_pick_effect = fx.instance_id;
+        st.chroma_pick_scene = scene_id;
+        st.chroma_pick_orig[0] = fx.chroma_key.key_color[0];
+        st.chroma_pick_orig[1] = fx.chroma_key.key_color[1];
+        st.chroma_pick_orig[2] = fx.chroma_key.key_color[2];
+        st.chroma_pick_cur[0] = fx.chroma_key.key_color[0];
+        st.chroma_pick_cur[1] = fx.chroma_key.key_color[1];
+        st.chroma_pick_cur[2] = fx.chroma_key.key_color[2];
+        st.chroma_pick_skip_click = true;
+        g_drag_layer = 0; g_drag_has_prev = false; g_resize_active = false; g_cam_drag = false;
+        compositor_set_chroma_bypass(l->id, fx.instance_id);
     };
 
     for (size_t i = 0; i < l->effects.size(); ++i) {
@@ -633,8 +645,8 @@ static void build_effect_stack(UIState& st, Layer* l, CompositionCommandQueue& q
         ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 4.0f);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(pad_x, pad_y));
         ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 0.0f);
-        const bool child_visible = ImGui::BeginChild("##fx_hdr", ImVec2(row_w, bar_h), ImGuiChildFlags_None,
-                                                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+        ImGui::BeginChild("##fx_hdr", ImVec2(row_w, bar_h), ImGuiChildFlags_None,
+                          ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
         const float inner_max_x = row_w - pad_x;
 
         // 第 1 行：显式锚定 [折叠箭头] -> [启用复选框] -> [效果名称] 的 x 坐标。
@@ -712,7 +724,7 @@ static void build_effect_stack(UIState& st, Layer* l, CompositionCommandQueue& q
             if (btn2(bx + (btn_sz + gap) * 2.0f, tr("effect.delete"), false)) { CompositionCommand c; c.type = CompositionCommand::Type::RemoveLayerEffect; c.layer = l->id; c.effect_instance = fx.instance_id; queue.push(c); }
         }
 
-        if (child_visible) ImGui::EndChild();   // BeginChild 无论 true/false 都成对
+        ImGui::EndChild();   // BeginChild 返回 false（裁剪）时也必须无条件配对 EndChild
         ImGui::PopStyleVar(3);    // ChildRounding, WindowPadding, ChildBorderSize
         ImGui::PopStyleColor(1);  // ChildBg
         ImGui::PopStyleVar(2);    // FramePadding, ItemSpacing
@@ -769,6 +781,8 @@ void build_properties_panel(UIState& st, Scene& scene, SceneCollection& collecti
                             const std::vector<std::shared_ptr<Z2ZSource>>& sources,
                             AudioMixer& mixer, int canvas_w, int canvas_h) {
     ImGui::Begin(win_title("panel.properties", "PanelProperties").c_str(), &st.show_properties);
+    // 预览可见时由预览面板先处理；这里仅在预览隐藏时接管，且只允许在非 UI 区域确认取色。
+    ui_process_chroma_eyedropper(st, scene, queue, ImGui::GetCurrentContext()->HoveredWindow == nullptr);
 
     // 浏览器模块安装完成 → 免重启热生效：重新初始化所有 !available() 的 BrowserSource
     if (browser_install_consume_done()) {
@@ -992,7 +1006,7 @@ void build_properties_panel(UIState& st, Scene& scene, SceneCollection& collecti
     }
 
     // ---- 可扩展效果栈（视觉/音频图层开放；仅 Null 图层不显示）----
-    if (l->has_visual() || l->has_audio()) build_effect_stack(st, l.get(), queue);
+    if (l->has_visual() || l->has_audio()) build_effect_stack(st, l.get(), queue, scene.id);
 
     ImGui::End();
 }

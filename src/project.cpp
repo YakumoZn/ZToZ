@@ -1,3 +1,4 @@
+#define NOMINMAX
 #include "project.h"
 #include "image.h"
 #include "settings.h"
@@ -11,6 +12,11 @@
 #include <fstream>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
+#include <cmath>
+#include <algorithm>
+#include <climits>
+#include <cstdint>
 
 using nlohmann::json;
 
@@ -38,9 +44,64 @@ static std::wstring to_wide(const std::string& utf8) {
     return out;
 }
 
+static float safe_float_value(const json& v, float def) {
+    if (!v.is_number()) return def;
+    const float f = v.get<float>();
+    return std::isfinite(f) ? f : def;
+}
+static float clamp_finite(float v, float lo, float hi, float def) {
+    if (!std::isfinite(v)) return def;
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+static float json_float(const json& j, const char* key, float def) {
+    if (!j.is_object() || !j.contains(key)) return def;
+    return safe_float_value(j[key], def);
+}
+static int json_int(const json& j, const char* key, int def) {
+    if (!j.is_object() || !j.contains(key)) return def;
+    const json& v = j[key];
+    if (v.is_number_unsigned()) {
+        const uint64_t n = v.get<uint64_t>();
+        return n > (uint64_t)INT_MAX ? def : (int)n;
+    }
+    if (v.is_number_integer()) {
+        const long long n = v.get<long long>();
+        if (n < (long long)INT_MIN || n > (long long)INT_MAX) return def;
+        return (int)n;
+    }
+    if (v.is_number_float()) {
+        const double d = v.get<double>();
+        if (!std::isfinite(d) || d < (double)INT_MIN || d > (double)INT_MAX) return def;
+        return (int)d;
+    }
+    return def;
+}
+static uint64_t json_uint(const json& j, const char* key, uint64_t def) {
+    if (!j.is_object() || !j.contains(key)) return def;
+    const json& v = j[key];
+    if (v.is_number_unsigned()) return v.get<uint64_t>();
+    if (v.is_number_integer()) {
+        const long long n = v.get<long long>();
+        return n < 0 ? def : (uint64_t)n;
+    }
+    if (v.is_number_float()) {
+        const double d = v.get<double>();
+        if (!std::isfinite(d) || d < 0.0 || d > (double)UINT64_MAX) return def;
+        return (uint64_t)d;
+    }
+    return def;
+}
+static bool json_bool(const json& j, const char* key, bool def) {
+    if (!j.is_object() || !j.contains(key) || !j[key].is_boolean()) return def;
+    return j[key].get<bool>();
+}
+static std::string json_string(const json& j, const char* key, const std::string& def) {
+    if (!j.is_object() || !j.contains(key) || !j[key].is_string()) return def;
+    return j[key].get<std::string>();
+}
 static XMFLOAT3 get_vec3(const json& v, const XMFLOAT3& def) {
     if (!v.is_array() || v.size() < 3) return def;
-    return {v[0].get<float>(), v[1].get<float>(), v[2].get<float>()};
+    return {safe_float_value(v[0], def.x), safe_float_value(v[1], def.y), safe_float_value(v[2], def.z)};
 }
 
 static std::shared_ptr<Z2ZSource> resolve_source(
@@ -80,10 +141,11 @@ static std::shared_ptr<Z2ZSource> resolve_source(
 
 static void load_camera(const json& j, SceneCamera& cam) {
     if (!j.is_object()) return;
-    cam.position = get_vec3(j.value("position", json::array()), cam.position);
-    cam.target   = get_vec3(j.value("target", json::array()), cam.target);
-    if (j.contains("fov")) cam.fov_deg = j["fov"].get<float>();
-    cam.parent_id = j.value("parent_id", (LayerId)0);   // 暂存旧 id，稍后经 id_map 重映射
+    if (j.contains("position")) cam.position = get_vec3(j["position"], cam.position);
+    if (j.contains("target"))   cam.target = get_vec3(j["target"], cam.target);
+    if (j.contains("up"))       cam.up = get_vec3(j["up"], cam.up);
+    cam.fov_deg = json_float(j, "fov", cam.fov_deg);
+    cam.parent_id = (LayerId)json_uint(j, "parent_id", cam.parent_id);   // 暂存旧 id，稍后经 id_map 重映射
 }
 
 static json window_props_to_json(const WindowCaptureProps& p) {
@@ -102,6 +164,7 @@ static WindowCaptureProps window_props_from_json(const json& j) {
     p.client_area = j.value("client_area", true); p.capture_cursor = j.value("capture_cursor", true);
     p.hide_border = j.value("hide_border", true); p.allow_transparency = j.value("allow_transparency", false);
     p.capture_audio = j.value("capture_audio", false);
+    p.method = std::max(0, std::min(p.method, 2));
     return p;
 }
 static json game_props_to_json(const GameCaptureProps& p) {
@@ -120,6 +183,8 @@ static GameCaptureProps game_props_from_json(const json& j) {
     p.capture_cursor = j.value("capture_cursor", true); p.client_area = j.value("client_area", true);
     p.hide_border = j.value("hide_border", true); p.allow_transparency = j.value("allow_transparency", false); p.dxgi_fallback = j.value("dxgi_fallback", true);
     p.capture_audio = j.value("capture_audio", false);
+    p.mode = std::max(0, std::min(p.mode, 2));
+    p.hotkey = std::max(0, std::min(p.hotkey, 4));
     return p;
 }
 static json effect_to_json(const LayerEffect& e) {
@@ -131,23 +196,32 @@ static json effect_to_json(const LayerEffect& e) {
     if (h) h->serialize_params(e, j);
     return j;
 }
-static LayerEffect effect_from_json(const json& j) {
-    LayerEffect e;
-    e.instance_id = j.value("id", (uint64_t)0);
-    std::string t = j.value("type", "crop");
-    const IEffectHandler* h = find_effect_handler_by_id(t);
-    e.type = h ? h->descriptor().type : EffectType::Crop;
-    e.enabled = j.value("enabled", true);
-    if (h) h->deserialize_params(e, j);
-    return e;
+// 返回 false 表示未知效果器/畸形效果数据：安全跳过，保留图层其余效果。
+static bool effect_from_json(const json& j, LayerEffect& out) {
+    if (!j.is_object()) return false;
+    try {
+        LayerEffect e;
+        e.instance_id = json_uint(j, "id", 0);
+        const std::string t = json_string(j, "type", "crop");
+        const IEffectHandler* h = find_effect_handler_by_id(t);
+        if (!h) return false;   // 未知效果器 ID：不再伪装成 Crop
+        e.type = h->descriptor().type;
+        e.enabled = json_bool(j, "enabled", true);
+        h->deserialize_params(e, j);
+        out = e;
+        return true;
+    } catch (...) {
+        return false;
+    }
 }
 
 static void load_scene_comp(const json& sj, Scene& scene) {
-    scene.width = sj.value("width", 1920);
-    scene.height = sj.value("height", 1080);
-    scene.fps = sj.value("fps", 60);
+    if (!sj.is_object()) return;
+    scene.width = json_int(sj, "width", 1920);
+    scene.height = json_int(sj, "height", 1080);
+    scene.fps = json_int(sj, "fps", 60);
     if (sj.contains("bg_color") && sj["bg_color"].is_array() && sj["bg_color"].size() >= 4) {
-        for (int i = 0; i < 4; ++i) scene.bg_color[i] = sj["bg_color"][i].get<float>();
+        for (int i = 0; i < 4; ++i) scene.bg_color[i] = safe_float_value(sj["bg_color"][i], scene.bg_color[i]);
     }
 }
 
@@ -197,6 +271,16 @@ static TextProps text_from_json(const json& j) {
     t.extents_w = j.value("extents_w", 600);
     t.extents_h = j.value("extents_h", 200);
     t.word_wrap = j.value("word_wrap", true);
+    t.font_size = std::max(1, std::min(t.font_size, 512));
+    t.align = std::max(0, std::min(t.align, 2));
+    t.outline_size = std::max(1, std::min(t.outline_size, 20));
+    t.extents_w = std::max(1, std::min(t.extents_w, 8192));
+    t.extents_h = std::max(1, std::min(t.extents_h, 8192));
+    for (int i = 0; i < 4; ++i) {
+        t.color[i] = clamp_finite(t.color[i], 0.0f, 1.0f, 1.0f);
+        t.outline_color[i] = clamp_finite(t.outline_color[i], 0.0f, 1.0f, 0.0f);
+        t.bg_color[i] = clamp_finite(t.bg_color[i], 0.0f, 1.0f, 0.0f);
+    }
     return t;
 }
 
@@ -225,6 +309,8 @@ static MediaProps media_from_json(const json& j) {
     m.muted = j.value("muted", false);
     m.clear_on_end = j.value("clear_on_end", true);
     m.close_when_inactive = j.value("close_when_inactive", true);
+    m.speed = clamp_finite(m.speed, 0.01f, 16.0f, 1.0f);
+    m.volume = clamp_finite(m.volume, 0.0f, 2.0f, 1.0f);
     return m;
 }
 
@@ -259,6 +345,10 @@ static BrowserProps browser_from_json(const json& j) {
     b.custom_css = j.value("custom_css", "body { background-color: rgba(0, 0, 0, 0); margin: 0px auto; overflow: hidden; }");
     b.shutdown_when_inactive = j.value("shutdown_when_inactive", false);
     b.refresh_on_activate = j.value("refresh_on_activate", false);
+    b.width = std::max(1, std::min(b.width, 8192));
+    b.height = std::max(1, std::min(b.height, 8192));
+    b.fps = std::max(1, std::min(b.fps, 240));
+    b.volume = clamp_finite(b.volume, 0.0f, 2.0f, 1.0f);
     return b;
 }
 
@@ -281,6 +371,9 @@ static CameraProps camera_from_json(const json& j) {
     c.height = j.value("height", 720);
     c.fps = j.value("fps", 30);
     c.mirror_x = j.value("mirror_x", true);
+    c.width = std::max(1, std::min(c.width, 8192));
+    c.height = std::max(1, std::min(c.height, 8192));
+    c.fps = std::max(1, std::min(c.fps, 240));
     return c;
 }
 
@@ -291,6 +384,7 @@ static void load_layer(const json& lj, Scene& scene,
                        ID3D11Device* device,
                        std::unordered_map<std::string, std::shared_ptr<Z2ZSource>>& file_map,
                        std::unordered_map<LayerId, LayerId>& id_map) {
+    if (!lj.is_object()) return;
     auto l = std::make_shared<Layer>();
     l->name = lj.value("name", "layer");
     l->visible = lj.value("visible", true);
@@ -326,7 +420,10 @@ static void load_layer(const json& lj, Scene& scene,
     l->opacity = lj.value("opacity", 1.0f);
     // 效果栈反序列化 + 旧工程迁移（100% 兼容旧 .z2z）
     if (lj.contains("effects") && lj["effects"].is_array()) {
-        for (auto& ej : lj["effects"]) l->effects.push_back(effect_from_json(ej));
+        for (auto& ej : lj["effects"]) {
+            LayerEffect e;
+            if (effect_from_json(ej, e)) l->effects.push_back(e);
+        }
     } else {
         float cl = lj.value("crop_left", 0.0f), cr = lj.value("crop_right", 0.0f);
         float ct = lj.value("crop_top", 0.0f), cb = lj.value("crop_bottom", 0.0f);
@@ -400,8 +497,8 @@ static void load_layer(const json& lj, Scene& scene,
         l->source = resolve_source(lj.value("source_file", ""), lj.value("source_name", ""),
                                    registry, source_list, textures, device, file_map);
     }
+    const LayerId saved_id = (LayerId)json_uint(lj, "id", 0);
     scene.add_layer(l);
-    LayerId saved_id = lj.value("id", 0);
     if (saved_id != 0) id_map[saved_id] = l->id;
 }
 
@@ -413,6 +510,168 @@ static void remap_nested_scene_ids(SceneCollection& collection,
             if (l->is_comp && l->nested_scene_id != 0) {
                 auto it = scene_id_map.find(l->nested_scene_id);
                 l->nested_scene_id = (it != scene_id_map.end()) ? it->second : 0;
+            }
+        }
+    }
+}
+
+static void sanitize_effect_params(LayerEffect& e) {
+    auto fc = [](float v, float lo, float hi, float def) { return clamp_finite(v, lo, hi, def); };
+    switch (e.type) {
+    case EffectType::Crop:
+        e.crop.left = std::max(0, std::min(e.crop.left, 100000));
+        e.crop.right = std::max(0, std::min(e.crop.right, 100000));
+        e.crop.top = std::max(0, std::min(e.crop.top, 100000));
+        e.crop.bottom = std::max(0, std::min(e.crop.bottom, 100000));
+        break;
+    case EffectType::ChromaKey:
+        for (int i = 0; i < 3; ++i) e.chroma_key.key_color[i] = fc(e.chroma_key.key_color[i], 0.0f, 1.0f, 0.0f);
+        e.chroma_key.similarity = fc(e.chroma_key.similarity, 0.0f, 1.0f, 0.40f);
+        e.chroma_key.smoothness = fc(e.chroma_key.smoothness, 0.0f, 1.0f, 0.08f);
+        e.chroma_key.spill = fc(e.chroma_key.spill, 0.0f, 1.0f, 0.10f);
+        break;
+    case EffectType::ColorCorrection:
+        e.color_correction.gamma = fc(e.color_correction.gamma, 0.10f, 3.0f, 1.0f);
+        e.color_correction.contrast = fc(e.color_correction.contrast, -1.0f, 1.0f, 0.0f);
+        e.color_correction.brightness = fc(e.color_correction.brightness, -1.0f, 1.0f, 0.0f);
+        e.color_correction.saturation = fc(e.color_correction.saturation, -1.0f, 1.0f, 0.0f);
+        e.color_correction.hue_shift = fc(e.color_correction.hue_shift, -180.0f, 180.0f, 0.0f);
+        break;
+    case EffectType::RoundedRect:
+        e.rounded_rect.radius_px = fc(e.rounded_rect.radius_px, 0.0f, 512.0f, 24.0f);
+        e.rounded_rect.feather_px = fc(e.rounded_rect.feather_px, 0.0f, 64.0f, 1.0f);
+        e.rounded_rect.border_width_px = fc(e.rounded_rect.border_width_px, 0.0f, 64.0f, 0.0f);
+        for (int i = 0; i < 4; ++i) e.rounded_rect.border_color[i] = fc(e.rounded_rect.border_color[i], 0.0f, 1.0f, 1.0f);
+        break;
+    case EffectType::ShapeMask:
+        e.shape_mask.shape = std::max(0, std::min(e.shape_mask.shape, 3));
+        e.shape_mask.feather = fc(e.shape_mask.feather, 0.0f, 0.5f, 0.05f);
+        e.shape_mask.corner_radius = fc(e.shape_mask.corner_radius, 0.0f, 0.5f, 0.15f);
+        e.shape_mask.scale_x = fc(e.shape_mask.scale_x, 0.05f, 1.5f, 1.0f);
+        e.shape_mask.scale_y = fc(e.shape_mask.scale_y, 0.05f, 1.5f, 1.0f);
+        e.shape_mask.offset_x = fc(e.shape_mask.offset_x, -0.5f, 0.5f, 0.0f);
+        e.shape_mask.offset_y = fc(e.shape_mask.offset_y, -0.5f, 0.5f, 0.0f);
+        break;
+    case EffectType::Blur:
+        e.blur.strength = fc(e.blur.strength, 0.0f, 100.0f, 20.0f);
+        break;
+    case EffectType::DropShadow:
+        for (int i = 0; i < 3; ++i) e.drop_shadow.color[i] = fc(e.drop_shadow.color[i], 0.0f, 1.0f, 0.0f);
+        e.drop_shadow.opacity = fc(e.drop_shadow.opacity, 0.0f, 1.0f, 0.6f);
+        e.drop_shadow.offset_x = fc(e.drop_shadow.offset_x, -100.0f, 100.0f, 8.0f);
+        e.drop_shadow.offset_y = fc(e.drop_shadow.offset_y, -100.0f, 100.0f, 8.0f);
+        e.drop_shadow.blur = fc(e.drop_shadow.blur, 0.0f, 64.0f, 16.0f);
+        break;
+    case EffectType::AudioGain:
+        e.gain.gain_db = fc(e.gain.gain_db, -30.0f, 30.0f, 0.0f);
+        break;
+    case EffectType::AudioGate: {
+        e.gate.close_threshold_db = fc(e.gate.close_threshold_db, -60.0f, 0.0f, -32.0f);
+        e.gate.open_threshold_db = fc(e.gate.open_threshold_db, -60.0f, 0.0f, -26.0f);
+        if (e.gate.open_threshold_db < e.gate.close_threshold_db) e.gate.open_threshold_db = e.gate.close_threshold_db;
+        e.gate.attack_ms = fc(e.gate.attack_ms, 0.0f, 500.0f, 25.0f);
+        e.gate.hold_ms = fc(e.gate.hold_ms, 0.0f, 2000.0f, 200.0f);
+        e.gate.release_ms = fc(e.gate.release_ms, 0.0f, 2000.0f, 150.0f);
+        break;
+    }
+    case EffectType::AudioCompressor:
+        e.compressor.threshold_db = fc(e.compressor.threshold_db, -60.0f, 0.0f, -18.0f);
+        e.compressor.ratio = fc(e.compressor.ratio, 1.0f, 32.0f, 4.0f);
+        e.compressor.attack_ms = fc(e.compressor.attack_ms, 0.0f, 200.0f, 6.0f);
+        e.compressor.release_ms = fc(e.compressor.release_ms, 0.0f, 2000.0f, 60.0f);
+        e.compressor.output_gain_db = fc(e.compressor.output_gain_db, -30.0f, 30.0f, 0.0f);
+        break;
+    default:
+        break;
+    }
+}
+
+// 坏工程/坏撤销快照载入后的统一钳位与悬空/环清理。
+static void sanitize_loaded_collection(SceneCollection& collection) {
+    auto clamp_int = [](int v, int lo, int hi, int def) { return v < lo ? lo : (v > hi ? hi : v); };
+    auto vec_finite = [](XMFLOAT3& v, const XMFLOAT3& def) {
+        if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z)) v = def;
+    };
+    for (auto& scene : collection.scenes) {
+        scene.width = clamp_int(scene.width, 1, 8192, 1920);
+        scene.height = clamp_int(scene.height, 1, 8192, 1080);
+        scene.fps = clamp_int(scene.fps, 1, 240, 60);
+        for (int i = 0; i < 4; ++i) scene.bg_color[i] = clamp_finite(scene.bg_color[i], 0.0f, 1.0f, 0.0f);
+
+        scene.camera.fov_deg = clamp_finite(scene.camera.fov_deg, 1.0f, 179.0f, 60.0f);
+        vec_finite(scene.camera.position, XMFLOAT3{ 0.0f, 0.0f, -5.0f });
+        vec_finite(scene.camera.target, XMFLOAT3{ 0.0f, 0.0f, 0.0f });
+        vec_finite(scene.camera.up, XMFLOAT3{ 0.0f, 1.0f, 0.0f });
+        if (scene.camera.up.x == 0.0f && scene.camera.up.y == 0.0f && scene.camera.up.z == 0.0f)
+            scene.camera.up = XMFLOAT3{ 0.0f, 1.0f, 0.0f };
+
+        for (auto& l : scene.layers()) {
+            l->opacity = clamp_finite(l->opacity, 0.0f, 1.0f, 1.0f);
+            l->x = clamp_finite(l->x, -1.0e7f, 1.0e7f, 0.0f);
+            l->y = clamp_finite(l->y, -1.0e7f, 1.0e7f, 0.0f);
+            l->w = clamp_finite(l->w, 1.0f, 16384.0f, 100.0f);
+            l->h = clamp_finite(l->h, 1.0f, 16384.0f, 100.0f);
+            l->rot_deg = clamp_finite(l->rot_deg, -36000.0f, 36000.0f, 0.0f);
+            vec_finite(l->position, XMFLOAT3{ 0.0f, 0.0f, 0.0f });
+            vec_finite(l->rotation_deg, XMFLOAT3{ 0.0f, 0.0f, 0.0f });
+            vec_finite(l->anchor_point, XMFLOAT3{ 0.0f, 0.0f, 0.0f });
+            l->scale.x = clamp_finite(l->scale.x, 0.01f, 100.0f, 1.0f);
+            l->scale.y = clamp_finite(l->scale.y, 0.01f, 100.0f, 1.0f);
+            l->scale.z = clamp_finite(l->scale.z, 0.01f, 100.0f, 1.0f);
+            l->audio_volume = clamp_finite(l->audio_volume, 0.0f, 2.0f, 1.0f);
+            l->audio_ref_dist = clamp_finite(l->audio_ref_dist, 0.01f, 1000.0f, 2.0f);
+            l->audio_max_dist = clamp_finite(l->audio_max_dist, 0.01f, 1000.0f, 15.0f);
+            if ((int)l->audio_kind < 0 || (int)l->audio_kind > 2) l->audio_kind = AudioCaptureKind::DesktopLoopback;
+
+            for (int i = 0; i < 4; ++i) l->solid_color[i] = clamp_finite(l->solid_color[i], 0.0f, 1.0f, 1.0f);
+            l->text_props.font_size = clamp_int(l->text_props.font_size, 1, 512, 48);
+            l->text_props.align = clamp_int(l->text_props.align, 0, 2, 0);
+            l->text_props.outline_size = clamp_int(l->text_props.outline_size, 1, 20, 2);
+            l->text_props.extents_w = clamp_int(l->text_props.extents_w, 1, 8192, 600);
+            l->text_props.extents_h = clamp_int(l->text_props.extents_h, 1, 8192, 200);
+            for (int i = 0; i < 4; ++i) {
+                l->text_props.color[i] = clamp_finite(l->text_props.color[i], 0.0f, 1.0f, 1.0f);
+                l->text_props.outline_color[i] = clamp_finite(l->text_props.outline_color[i], 0.0f, 1.0f, 0.0f);
+                l->text_props.bg_color[i] = clamp_finite(l->text_props.bg_color[i], 0.0f, 1.0f, 0.0f);
+            }
+            l->media_props.speed = clamp_finite(l->media_props.speed, 0.01f, 16.0f, 1.0f);
+            l->media_props.volume = clamp_finite(l->media_props.volume, 0.0f, 2.0f, 1.0f);
+            l->browser_props.width = clamp_int(l->browser_props.width, 1, 8192, 800);
+            l->browser_props.height = clamp_int(l->browser_props.height, 1, 8192, 600);
+            l->browser_props.fps = clamp_int(l->browser_props.fps, 1, 240, 30);
+            l->browser_props.volume = clamp_finite(l->browser_props.volume, 0.0f, 2.0f, 1.0f);
+            l->camera_props.width = clamp_int(l->camera_props.width, 1, 8192, 1280);
+            l->camera_props.height = clamp_int(l->camera_props.height, 1, 8192, 720);
+            l->camera_props.fps = clamp_int(l->camera_props.fps, 1, 240, 30);
+            l->window_props.method = clamp_int(l->window_props.method, 0, 2, 0);
+            l->game_props.mode = clamp_int(l->game_props.mode, 0, 2, 0);
+            l->game_props.hotkey = clamp_int(l->game_props.hotkey, 0, 4, 0);
+
+            for (auto& e : l->effects) sanitize_effect_params(e);
+        }
+
+        // 父级环/悬空父级：沿父链检测，任一点缺失或回到已访问节点即解绑。
+        for (auto& l : scene.layers()) {
+            std::unordered_set<LayerId> seen;
+            LayerId cur = l->id;
+            bool invalid = false;
+            while (cur != 0) {
+                if (!seen.insert(cur).second) { invalid = true; break; }
+                auto node = scene.layer(cur);
+                if (!node) { invalid = true; break; }
+                cur = node->parent_id;
+            }
+            if (invalid) l->parent_id = 0;
+        }
+        if (scene.camera.parent_id != 0 && !scene.layer(scene.camera.parent_id))
+            scene.camera.parent_id = 0;
+
+        // 嵌套合成环：加载的 .z2z 也不能通过 A->B->A 触发递归；保留合法嵌套。
+        for (auto& l : scene.layers()) {
+            if (l->is_comp && l->nested_scene_id != 0) {
+                if (!collection.find_scene(l->nested_scene_id) ||
+                    collection.would_create_scene_cycle(scene.id, l->nested_scene_id))
+                    l->nested_scene_id = 0;
             }
         }
     }
@@ -527,25 +786,63 @@ bool load_project(const wchar_t* path, SceneCollection& collection, SourceRegist
     try { ifs >> j; }
     catch (...) { return false; }
 
+    if (!j.is_object()) return false;
     std::unordered_map<std::string, std::shared_ptr<Z2ZSource>> file_map;
-    int version = j.value("version", 1);
-
-    if (version >= 2 && j.contains("scenes") && j["scenes"].is_array()) {
-        collection.scenes.clear();
-        collection.reset_id_counter();
-        std::unordered_map<SceneId, SceneId> scene_id_map;
-        for (auto& sj : j["scenes"]) {
-            Scene scene;
-            SceneId old_id = sj.value("id", (SceneId)0);
-            scene.id = collection.allocate_id();
-            scene_id_map[old_id] = scene.id;
-            scene.name = sj.value("name", "Scene");
-            load_scene_comp(sj, scene);
-            if (sj.contains("camera")) load_camera(sj["camera"], scene.camera);
-            if (sj.contains("layers") && sj["layers"].is_array()) {
+    const int version = json_int(j, "version", 1);
+    try {
+        if (version >= 2 && j.contains("scenes") && j["scenes"].is_array()) {
+            collection.scenes.clear();
+            collection.reset_id_counter();
+            std::unordered_map<SceneId, SceneId> scene_id_map;
+            for (auto& sj : j["scenes"]) {
+                if (!sj.is_object()) continue;
+                try {
+                    Scene scene;
+                    const SceneId old_id = (SceneId)json_uint(sj, "id", 0);
+                    scene.id = collection.allocate_id();
+                    scene.name = json_string(sj, "name", "Scene");
+                    load_scene_comp(sj, scene);
+                    if (sj.contains("camera") && sj["camera"].is_object()) load_camera(sj["camera"], scene.camera);
+                    if (sj.contains("layers") && sj["layers"].is_array()) {
+                        std::unordered_map<LayerId, LayerId> id_map;
+                        for (auto it = sj["layers"].rbegin(); it != sj["layers"].rend(); ++it) {
+                            try { load_layer(*it, scene, registry, source_list, textures, device, file_map, id_map); }
+                            catch (...) { continue; }   // 单个畸形图层跳过，其余继续
+                        }
+                        for (auto& l : scene.layers()) {
+                            if (l->parent_id != 0) {
+                                auto it = id_map.find(l->parent_id);
+                                l->parent_id = (it != id_map.end()) ? it->second : 0;
+                            }
+                        }
+                        if (scene.camera.parent_id != 0) {
+                            auto it = id_map.find(scene.camera.parent_id);
+                            scene.camera.parent_id = (it != id_map.end()) ? it->second : 0;
+                        }
+                    }
+                    scene_id_map[old_id] = scene.id;
+                    collection.scenes.push_back(std::move(scene));
+                } catch (...) {
+                    continue;   // 单个畸形场景跳过
+                }
+            }
+            remap_nested_scene_ids(collection, scene_id_map);
+            if (collection.scenes.empty()) collection.clear_to_single();
+            collection.active_index = json_int(j, "active_scene", 0);
+            if (collection.active_index < 0 || collection.active_index >= (int)collection.scenes.size())
+                collection.active_index = 0;
+        } else {
+            // version 1：单场景旧格式
+            collection.clear_to_single();
+            Scene& scene = collection.scenes[0];
+            scene.name = json_string(j, "name", "Scene");
+            if (j.contains("camera") && j["camera"].is_object()) load_camera(j["camera"], scene.camera);
+            if (j.contains("layers") && j["layers"].is_array()) {
                 std::unordered_map<LayerId, LayerId> id_map;
-                for (auto it = sj["layers"].rbegin(); it != sj["layers"].rend(); ++it)
-                    load_layer(*it, scene, registry, source_list, textures, device, file_map, id_map);
+                for (auto& lj : j["layers"]) {
+                    try { load_layer(lj, scene, registry, source_list, textures, device, file_map, id_map); }
+                    catch (...) { continue; }
+                }
                 for (auto& l : scene.layers()) {
                     if (l->parent_id != 0) {
                         auto it = id_map.find(l->parent_id);
@@ -557,36 +854,13 @@ bool load_project(const wchar_t* path, SceneCollection& collection, SourceRegist
                     scene.camera.parent_id = (it != id_map.end()) ? it->second : 0;
                 }
             }
-            collection.scenes.push_back(std::move(scene));
+            collection.active_index = 0;
         }
-        remap_nested_scene_ids(collection, scene_id_map);
-        if (collection.scenes.empty()) collection.clear_to_single();
-        collection.active_index = j.value("active_scene", 0);
-        if (collection.active_index >= (int)collection.scenes.size()) collection.active_index = 0;
-    } else {
-        // version 1：单场景旧格式
-        collection.clear_to_single();
-        Scene& scene = collection.scenes[0];
-        scene.name = j.value("name", "Scene");
-        if (j.contains("camera")) load_camera(j["camera"], scene.camera);
-        if (j.contains("layers") && j["layers"].is_array()) {
-            std::unordered_map<LayerId, LayerId> id_map;
-            for (auto& lj : j["layers"]) {
-                load_layer(lj, scene, registry, source_list, textures, device, file_map, id_map);
-            }
-            for (auto& l : scene.layers()) {
-                if (l->parent_id != 0) {
-                    auto it = id_map.find(l->parent_id);
-                    l->parent_id = (it != id_map.end()) ? it->second : 0;
-                }
-            }
-            if (scene.camera.parent_id != 0) {
-                auto it = id_map.find(scene.camera.parent_id);
-                scene.camera.parent_id = (it != id_map.end()) ? it->second : 0;
-            }
-        }
+        sanitize_loaded_collection(collection);
+        return true;
+    } catch (...) {
+        return false;
     }
-    return true;
 }
 
 // ---- 撤销/重做：按 file_path/name 匹配已有源（不重新导入，避免重复纹理） ----
@@ -604,6 +878,7 @@ static void load_layer_match(const json& lj, Scene& scene,
                              const std::vector<std::shared_ptr<Z2ZSource>>& source_list,
                              std::unordered_map<LayerId, LayerId>& id_map,
                              ID3D11Device* device) {
+    if (!lj.is_object()) return;
     auto l = std::make_shared<Layer>();
     l->name = lj.value("name", "layer");
     l->visible = lj.value("visible", true);
@@ -639,7 +914,10 @@ static void load_layer_match(const json& lj, Scene& scene,
     l->opacity = lj.value("opacity", 1.0f);
     // 效果栈反序列化 + 旧工程迁移（100% 兼容旧 .z2z）
     if (lj.contains("effects") && lj["effects"].is_array()) {
-        for (auto& ej : lj["effects"]) l->effects.push_back(effect_from_json(ej));
+        for (auto& ej : lj["effects"]) {
+            LayerEffect e;
+            if (effect_from_json(ej, e)) l->effects.push_back(e);
+        }
     } else {
         float cl = lj.value("crop_left", 0.0f), cr = lj.value("crop_right", 0.0f);
         float ct = lj.value("crop_top", 0.0f), cb = lj.value("crop_bottom", 0.0f);
@@ -712,8 +990,8 @@ static void load_layer_match(const json& lj, Scene& scene,
     } else if (!l->is_comp) {
         l->source = match_source(lj.value("source_file", ""), lj.value("source_name", ""), source_list);
     }
+    const LayerId saved_id = (LayerId)json_uint(lj, "id", 0);
     scene.add_layer(l);
-    LayerId saved_id = lj.value("id", 0);
     if (saved_id != 0) id_map[saved_id] = l->id;
 }
 
@@ -724,23 +1002,61 @@ bool deserialize_collection(const std::string& text, SceneCollection& collection
     try { j = json::parse(text); }
     catch (...) { return false; }
 
-    int version = j.value("version", 1);
-    if (version >= 2 && j.contains("scenes") && j["scenes"].is_array()) {
-        collection.scenes.clear();
-        collection.reset_id_counter();
-        std::unordered_map<SceneId, SceneId> scene_id_map;
-        for (auto& sj : j["scenes"]) {
-            Scene scene;
-            SceneId old_id = sj.value("id", (SceneId)0);
-            scene.id = collection.allocate_id();
-            scene_id_map[old_id] = scene.id;
-            scene.name = sj.value("name", "Scene");
-            load_scene_comp(sj, scene);
-            if (sj.contains("camera")) load_camera(sj["camera"], scene.camera);
-            if (sj.contains("layers") && sj["layers"].is_array()) {
+    if (!j.is_object()) return false;
+    const int version = json_int(j, "version", 1);
+    try {
+        if (version >= 2 && j.contains("scenes") && j["scenes"].is_array()) {
+            collection.scenes.clear();
+            collection.reset_id_counter();
+            std::unordered_map<SceneId, SceneId> scene_id_map;
+            for (auto& sj : j["scenes"]) {
+                if (!sj.is_object()) continue;
+                try {
+                    Scene scene;
+                    const SceneId old_id = (SceneId)json_uint(sj, "id", 0);
+                    scene.id = collection.allocate_id();
+                    scene.name = json_string(sj, "name", "Scene");
+                    load_scene_comp(sj, scene);
+                    if (sj.contains("camera") && sj["camera"].is_object()) load_camera(sj["camera"], scene.camera);
+                    if (sj.contains("layers") && sj["layers"].is_array()) {
+                        std::unordered_map<LayerId, LayerId> id_map;
+                        for (auto it = sj["layers"].rbegin(); it != sj["layers"].rend(); ++it) {
+                            try { load_layer_match(*it, scene, source_list, id_map, device); }
+                            catch (...) { continue; }
+                        }
+                        for (auto& l : scene.layers()) {
+                            if (l->parent_id != 0) {
+                                auto it = id_map.find(l->parent_id);
+                                l->parent_id = (it != id_map.end()) ? it->second : 0;
+                            }
+                        }
+                        if (scene.camera.parent_id != 0) {
+                            auto it = id_map.find(scene.camera.parent_id);
+                            scene.camera.parent_id = (it != id_map.end()) ? it->second : 0;
+                        }
+                    }
+                    scene_id_map[old_id] = scene.id;
+                    collection.scenes.push_back(std::move(scene));
+                } catch (...) {
+                    continue;
+                }
+            }
+            remap_nested_scene_ids(collection, scene_id_map);
+            if (collection.scenes.empty()) collection.clear_to_single();
+            collection.active_index = json_int(j, "active_scene", 0);
+            if (collection.active_index < 0 || collection.active_index >= (int)collection.scenes.size())
+                collection.active_index = 0;
+        } else {
+            collection.clear_to_single();
+            Scene& scene = collection.scenes[0];
+            scene.name = json_string(j, "name", "Scene");
+            if (j.contains("camera") && j["camera"].is_object()) load_camera(j["camera"], scene.camera);
+            if (j.contains("layers") && j["layers"].is_array()) {
                 std::unordered_map<LayerId, LayerId> id_map;
-                for (auto it = sj["layers"].rbegin(); it != sj["layers"].rend(); ++it)
-                    load_layer_match(*it, scene, source_list, id_map, device);
+                for (auto it = j["layers"].rbegin(); it != j["layers"].rend(); ++it) {
+                    try { load_layer_match(*it, scene, source_list, id_map, device); }
+                    catch (...) { continue; }
+                }
                 for (auto& l : scene.layers()) {
                     if (l->parent_id != 0) {
                         auto it = id_map.find(l->parent_id);
@@ -752,34 +1068,13 @@ bool deserialize_collection(const std::string& text, SceneCollection& collection
                     scene.camera.parent_id = (it != id_map.end()) ? it->second : 0;
                 }
             }
-            collection.scenes.push_back(std::move(scene));
+            collection.active_index = 0;
         }
-        remap_nested_scene_ids(collection, scene_id_map);
-        if (collection.scenes.empty()) collection.clear_to_single();
-        collection.active_index = j.value("active_scene", 0);
-        if (collection.active_index >= (int)collection.scenes.size()) collection.active_index = 0;
-    } else {
-        collection.clear_to_single();
-        Scene& scene = collection.scenes[0];
-        scene.name = j.value("name", "Scene");
-        if (j.contains("camera")) load_camera(j["camera"], scene.camera);
-        if (j.contains("layers") && j["layers"].is_array()) {
-            std::unordered_map<LayerId, LayerId> id_map;
-            for (auto it = j["layers"].rbegin(); it != j["layers"].rend(); ++it)
-                load_layer_match(*it, scene, source_list, id_map, device);
-            for (auto& l : scene.layers()) {
-                if (l->parent_id != 0) {
-                    auto it = id_map.find(l->parent_id);
-                    l->parent_id = (it != id_map.end()) ? it->second : 0;
-                }
-            }
-            if (scene.camera.parent_id != 0) {
-                auto it = id_map.find(scene.camera.parent_id);
-                scene.camera.parent_id = (it != id_map.end()) ? it->second : 0;
-            }
-        }
+        sanitize_loaded_collection(collection);
+        return true;
+    } catch (...) {
+        return false;
     }
-    return true;
 }
 
 } // namespace z2z

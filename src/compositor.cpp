@@ -14,12 +14,32 @@
 #include <cmath>
 #include <cstring>
 #include <cstdio>
+#include <atomic>
 #include <unordered_map>
 #pragma comment(lib, "d3dcompiler.lib")
 
 namespace z2z {
 
 using namespace DirectX;
+
+namespace {
+std::atomic<bool> g_chroma_bypass_active{false};
+std::atomic<LayerId> g_chroma_bypass_layer{0};
+std::atomic<uint64_t> g_chroma_bypass_effect{0};
+std::atomic<uint64_t> g_chroma_bypass_until{0};
+}
+
+void compositor_set_chroma_bypass(LayerId layer, uint64_t effect_instance) {
+    g_chroma_bypass_layer.store(layer, std::memory_order_relaxed);
+    g_chroma_bypass_effect.store(effect_instance, std::memory_order_relaxed);
+    // UI 每帧刷新；若面板全部隐藏导致处理链中断，500ms 后自动失效，避免抠像被永久旁路。
+    g_chroma_bypass_until.store(GetTickCount64() + 500, std::memory_order_relaxed);
+    g_chroma_bypass_active.store(true, std::memory_order_release);
+}
+
+void compositor_clear_chroma_bypass() {
+    g_chroma_bypass_active.store(false, std::memory_order_release);
+}
 
 // 2D 四边形：y-down，uv 左上原点
 static const Vertex kQuad2D[4] = {
@@ -52,22 +72,81 @@ static ID3D11Buffer* make_buffer(ID3D11Device* dev, const void* data, UINT bytes
 // 从图层构建单 Pass 视觉滤镜参数（裁剪/色度键从效果栈换算，归一化含 >=1px 保护）
 static VisualParams make_visual_params(const std::shared_ptr<Layer>& l, bool y_flip) {
     VisualParams p;
-    p.opacity = l->opacity < 0.0f ? 0.0f : (l->opacity > 1.0f ? 1.0f : l->opacity);
+    auto fc = [](float v, float lo, float hi, float def) {
+        if (!std::isfinite(v)) return def;
+        return v < lo ? lo : (v > hi ? hi : v);
+    };
+    p.opacity = fc(l->opacity, 0.0f, 1.0f, 1.0f);
     float cl, cr, ct, cb; l->crop_normalized(cl, cr, ct, cb);
     p.crop_left = cl; p.crop_right = cr; p.crop_top = ct; p.crop_bottom = cb;
     const bool is_dxgi_desktop = l->source && dynamic_cast<DxgiCaptureSource*>(l->source.get()) != nullptr;
+    bool is_game_dxgi = false;
+    if (l->is_game && l->source) {
+        if (auto* gs = dynamic_cast<GameCaptureSource*>(l->source.get()))
+            is_game_dxgi = gs->status().find("DXGI") != std::string::npos;
+    }
     p.force_opaque = (l->is_window && !l->window_props.allow_transparency) ||
                      (l->is_game && !l->game_props.allow_transparency) ||
-                     is_dxgi_desktop;
+                     is_dxgi_desktop || is_game_dxgi;
     // 源 Alpha 格式：image/text/solid/browser/media/comp 均已预乘；window/game/DXGI 桌面为直通。
     // DXGI Desktop Duplication 的 BGRA alpha 可能为 0/未定义，必须强制不透明，否则模糊/后处理会整层透明。
     p.source_premultiplied = !(l->is_window || l->is_game || is_dxgi_desktop);
+    const bool chroma_bypass = g_chroma_bypass_active.load(std::memory_order_acquire) &&
+                               GetTickCount64() <= g_chroma_bypass_until.load(std::memory_order_relaxed) &&
+                               g_chroma_bypass_layer.load(std::memory_order_relaxed) == l->id;
+    const uint64_t bypass_effect = g_chroma_bypass_effect.load(std::memory_order_relaxed);
     // 遍历效果栈，委托各 handler 写入视觉参数（apply_visual）
     for (auto& fx : l->effects) {
         if (!fx.enabled) continue;
+        // 吸管取色期间跳过目标抠像，让未抠像的原始画面留在预览中；确认/取消后立即恢复。
+        if (chroma_bypass && fx.type == EffectType::ChromaKey && fx.instance_id == bypass_effect) continue;
         const IEffectHandler* h = find_effect_handler(fx.type);
         if (h) h->apply_visual(*l, fx, p);
     }
+    // 规则参数统一钳位/有限化：防止坏工程、极端滑块或 NaN/Inf 进入 HLSL 常量缓冲。
+    p.crop_left   = fc(p.crop_left,   0.0f, 1.0f, 0.0f);
+    p.crop_right  = fc(p.crop_right,  0.0f, 1.0f, 0.0f);
+    p.crop_top    = fc(p.crop_top,    0.0f, 1.0f, 0.0f);
+    p.crop_bottom = fc(p.crop_bottom, 0.0f, 1.0f, 0.0f);
+    if (p.crop_left + p.crop_right >= 0.999f) { p.crop_left = 0.0f; p.crop_right = 0.0f; }
+    if (p.crop_top + p.crop_bottom >= 0.999f) { p.crop_top = 0.0f; p.crop_bottom = 0.0f; }
+
+    for (int i = 0; i < 3; ++i) p.key_color[i] = fc(p.key_color[i], 0.0f, 1.0f, 0.0f);
+    p.similarity = fc(p.similarity, 0.0f, 1.0f, 0.40f);
+    p.smoothness = fc(p.smoothness, 0.0f, 1.0f, 0.08f);
+    p.spill      = fc(p.spill,      0.0f, 1.0f, 0.10f);
+
+    p.gamma       = fc(p.gamma,       0.10f, 3.0f, 1.0f);
+    p.contrast    = fc(p.contrast,   -1.0f,  1.0f, 0.0f);
+    p.brightness  = fc(p.brightness, -1.0f,  1.0f, 0.0f);
+    p.saturation  = fc(p.saturation, -1.0f,  1.0f, 0.0f);
+    p.hue_shift   = fc(p.hue_shift, -180.0f, 180.0f, 0.0f);
+
+    p.radius_px       = fc(p.radius_px,       0.0f, 512.0f, 24.0f);
+    p.feather_px      = fc(p.feather_px,      0.0f,  64.0f, 1.0f);
+    p.border_width_px = fc(p.border_width_px, 0.0f,  64.0f, 0.0f);
+    for (int i = 0; i < 4; ++i) p.border_color[i] = fc(p.border_color[i], 0.0f, 1.0f, 1.0f);
+
+    p.mask_shape = p.mask_shape < 0 ? 0 : (p.mask_shape > 3 ? 3 : p.mask_shape);
+    p.mask_feather       = fc(p.mask_feather,       0.0f, 0.5f, 0.05f);
+    p.mask_corner_radius = fc(p.mask_corner_radius, 0.0f, 0.5f, 0.15f);
+    p.mask_scale_x       = fc(p.mask_scale_x,       0.01f, 4.0f, 1.0f);   // 防 0 缩放导致 SDF 除零
+    p.mask_scale_y       = fc(p.mask_scale_y,       0.01f, 4.0f, 1.0f);
+    p.mask_offset_x      = fc(p.mask_offset_x,     -1.0f, 1.0f, 0.0f);
+    p.mask_offset_y      = fc(p.mask_offset_y,     -1.0f, 1.0f, 0.0f);
+
+    p.rect_size[0] = fc(p.rect_size[0], 0.0f, 32768.0f, 1.0f);
+    p.rect_size[1] = fc(p.rect_size[1], 0.0f, 32768.0f, 1.0f);
+
+    p.blur_strength = fc(p.blur_strength, 0.0f, 100.0f, 20.0f);
+    if (p.blur_enabled && p.blur_strength <= 0.0f) p.blur_enabled = false;   // 0 = 零开销直通
+
+    p.shadow_opacity  = fc(p.shadow_opacity, 0.0f, 1.0f, 0.6f);
+    p.shadow_offset_x = fc(p.shadow_offset_x, -100.0f, 100.0f, 8.0f);
+    p.shadow_offset_y = fc(p.shadow_offset_y, -100.0f, 100.0f, 8.0f);
+    p.shadow_blur     = fc(p.shadow_blur, 0.0f, 64.0f, 16.0f);
+    for (int i = 0; i < 3; ++i) p.shadow_color[i] = fc(p.shadow_color[i], 0.0f, 1.0f, 0.0f);
+
     p.y_flip = y_flip;
     return p;
 }
@@ -407,7 +486,8 @@ void Compositor::begin_transition(ID3D11Device* dev, ID3D11DeviceContext* ctx,
 void Compositor::render(ID3D11DeviceContext* ctx, ID3D11RenderTargetView* rtv,
                         SceneCollection& collection, float width, float height) {
     Scene* scene = collection.active();
-    if (!scene) return;
+    if (!ctx || !rtv || !scene || !(width > 0.0f) || !(height > 0.0f) ||
+        !std::isfinite(width) || !std::isfinite(height)) return;
     tick_animated_textures(ctx);
     rendered_.clear();
     render_scene(ctx, rtv, *scene, collection, width, height, 0);
@@ -437,7 +517,7 @@ void Compositor::render(ID3D11DeviceContext* ctx, ID3D11RenderTargetView* rtv,
                          XMFLOAT4(weight, 0.0f, 0.0f, 0.0f),
                          XMFLOAT4(0.0f, 0.0f, 0.0f, 0.0f),
                          XMFLOAT4(0.0f, 0.0f, 0.0f, 0.0f),
-                         XMFLOAT4(1.0f, 1.0f, 0.0f, 0.0f));
+                         XMFLOAT4(1.0f, 1.0f, 0.0f, 0.0f), post_sampler_);
     ID3D11ShaderResourceView* nulls[1] = { nullptr };
     ctx->PSSetShaderResources(0, 1, nulls);
 }
@@ -445,6 +525,8 @@ void Compositor::render(ID3D11DeviceContext* ctx, ID3D11RenderTargetView* rtv,
 void Compositor::render_scene(ID3D11DeviceContext* ctx, ID3D11RenderTargetView* rtv,
                               Scene& scene, SceneCollection& collection,
                               float width, float height, int depth) {
+    if (!ctx || !rtv || !(width > 0.0f) || !(height > 0.0f) ||
+        !std::isfinite(width) || !std::isfinite(height)) return;
     const std::vector<Segment>& segs = scene.segments();
 
     ctx->ClearRenderTargetView(rtv, scene.bg_color);
@@ -685,10 +767,15 @@ bool Compositor::init_post_fx(ID3D11Device* dev) {
     sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
     sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
     dev->CreateSamplerState(&sd, &post_sampler_);
+    D3D11_SAMPLER_DESC border_sd = sd;
+    border_sd.AddressU = border_sd.AddressV = border_sd.AddressW = D3D11_TEXTURE_ADDRESS_BORDER;
+    border_sd.BorderColor[0] = border_sd.BorderColor[1] = border_sd.BorderColor[2] = border_sd.BorderColor[3] = 0.0f;
+    dev->CreateSamplerState(&border_sd, &post_sampler_border_);
     return true;
 }
 
 void Compositor::shutdown_post_fx() {
+    if (post_sampler_border_) post_sampler_border_->Release();
     if (post_sampler_) post_sampler_->Release();
     if (highlight_cb_) highlight_cb_->Release();
     if (post_ps_highlight_) post_ps_highlight_->Release();
@@ -708,6 +795,7 @@ void Compositor::shutdown_post_fx() {
         if (post_[i].tex) post_[i].tex->Release();
         post_[i] = PostRT{};
     }
+    post_sampler_border_ = nullptr;
     post_sampler_ = nullptr;
     post_cb_ = nullptr;
     post_ps_transition_ = nullptr;
@@ -723,6 +811,7 @@ void Compositor::shutdown_post_fx() {
 }
 
 void Compositor::ensure_post_rt(ID3D11Device* dev, UINT w, UINT h) {
+    if (!dev || w < 1 || h < 1 || w > 8192 || h > 8192) return;   // 非法/超大纹理尺寸安全跳过
     if (post_w_ == w && post_h_ == h && post_[0].tex) return;
     for (int i = 0; i < 3; ++i) {
         if (post_[i].srv) post_[i].srv->Release();
@@ -749,7 +838,7 @@ void Compositor::post_fullscreen_pass(ID3D11DeviceContext* ctx, ID3D11RenderTarg
                                       ID3D11PixelShader* ps,
                                       ID3D11ShaderResourceView* srv0, ID3D11ShaderResourceView* srv1,
                                       const XMFLOAT4& c0, const XMFLOAT4& c1, const XMFLOAT4& c2,
-                                      const XMFLOAT4& c3) {
+                                      const XMFLOAT4& c3, ID3D11SamplerState* sampler) {
     PostCB cb;
     cb.ViewProj = XMMatrixIdentity();
     cb.World = XMMatrixIdentity();
@@ -765,7 +854,8 @@ void Compositor::post_fullscreen_pass(ID3D11DeviceContext* ctx, ID3D11RenderTarg
     ctx->PSSetShader(ps, nullptr, 0);
     ctx->VSSetConstantBuffers(0, 1, &post_cb_);
     ctx->PSSetConstantBuffers(0, 1, &post_cb_);
-    ctx->PSSetSamplers(0, 1, &post_sampler_);
+    ID3D11SamplerState* use_sampler = sampler ? sampler : post_sampler_;
+    ctx->PSSetSamplers(0, 1, &use_sampler);
     ID3D11ShaderResourceView* srvs[2] = { srv0, srv1 };
     ctx->PSSetShaderResources(0, 2, srvs);
     UINT stride = sizeof(Vertex), off = 0;
@@ -787,6 +877,10 @@ bool Compositor::draw_layer_posted(ID3D11DeviceContext* ctx, ID3D11RenderTargetV
 
     float minx, miny, maxx, maxy;
     compute_quad_aabb(world, viewProj, width, height, minx, miny, maxx, maxy);
+    if (!std::isfinite(minx) || !std::isfinite(miny) || !std::isfinite(maxx) || !std::isfinite(maxy) ||
+        maxx <= minx || maxy <= miny) {
+        return false;   // 非法变换/退化投影：安全跳过离屏后处理，绝不把 NaN/超大尺寸送入 D3D11
+    }
 
     // 对称留白：投影 = max(|offset|) + blur*1.4 + 4（3-sigma 尾迹全包容），模糊叠加取最大
     UINT pad = 0;
@@ -802,16 +896,19 @@ bool Compositor::draw_layer_posted(ID3D11DeviceContext* ctx, ID3D11RenderTargetV
         if (bpad > pad) pad = bpad;
     }
     if (pad > 256) pad = 256;
-    UINT qw = (UINT)std::ceil(maxx - minx);
-    UINT qh = (UINT)std::ceil(maxy - miny);
-    if (qw < 1) qw = 1; if (qh < 1) qh = 1;
+    const float qwf = std::ceil(maxx - minx);
+    const float qhf = std::ceil(maxy - miny);
+    if (!std::isfinite(qwf) || !std::isfinite(qhf)) return false;
+    const UINT qw = (qwf > 8192.0f) ? 8192u : (UINT)qwf;
+    const UINT qh = (qhf > 8192.0f) ? 8192u : (UINT)qhf;
     const UINT rw = qw + pad * 2, rh = qh + pad * 2;
-    ensure_post_rt(dev_, rw, rh);
+    const bool post_too_large = qwf > 8192.0f || qhf > 8192.0f || rw > 8192 || rh > 8192;
+    if (!post_too_large) ensure_post_rt(dev_, rw, rh);
 
     UINT stride = sizeof(Vertex), off = 0;
 
-    // 后处理 RT 创建失败时不能让图层静默消失：退回单 Pass 直接绘制（仍受效果链支持）。
-    if (!post_[0].tex || !post_[0].rtv || !post_[0].srv ||
+    // 后处理 RT 创建失败/尺寸过大时不能让图层静默消失：退回单 Pass 直接绘制（仍受效果链支持）。
+    if (post_too_large || !post_[0].tex || !post_[0].rtv || !post_[0].srv ||
         !post_[1].tex || !post_[1].rtv || !post_[1].srv ||
         (p.shadow_enabled && (!post_[2].tex || !post_[2].rtv || !post_[2].srv))) {
         D3D11_VIEWPORT vpFull{ 0.0f, 0.0f, width, height, 0.0f, 1.0f };
@@ -863,7 +960,8 @@ bool Compositor::draw_layer_posted(ID3D11DeviceContext* ctx, ID3D11RenderTargetV
             const float offpx = (float)(i + 1);
             const XMFLOAT4 c0(1.0f / rw, 1.0f / rh, offpx, 0.0f);
             post_fullscreen_pass(ctx, post_[other].rtv, post_ps_blur_, post_[content].srv, nullptr,
-                                 c0, XMFLOAT4(0, 0, 0, 0), XMFLOAT4(0, 0, 0, 0), XMFLOAT4(1, 1, 0, 0));
+                                 c0, XMFLOAT4(0, 0, 0, 0), XMFLOAT4(0, 0, 0, 0), XMFLOAT4(1, 1, 0, 0),
+                                 p.blur_preserve_edges ? post_sampler_ : post_sampler_border_);
             std::swap(content, other);
         }
     }
@@ -883,11 +981,11 @@ bool Compositor::draw_layer_posted(ID3D11DeviceContext* ctx, ID3D11RenderTargetV
         ctx->ClearRenderTargetView(post_[2].rtv, z);
         ctx->ClearRenderTargetView(post_[free_rt].rtv, z);
         // 3a) 阴影 Alpha 生成（偏移采样，无模糊）
-        post_fullscreen_pass(ctx, post_[2].rtv, post_ps_shadow_gen_, post_[content].srv, nullptr, c0, c1, c2, c3);
+        post_fullscreen_pass(ctx, post_[2].rtv, post_ps_shadow_gen_, post_[content].srv, nullptr, c0, c1, c2, c3, post_sampler_);
         // 3b) 两趟可分离高斯（H + V），blur<=0.01 跳过直通
         if (p.shadow_blur > 0.01f) {
-            post_fullscreen_pass(ctx, post_[free_rt].rtv, post_ps_shadow_blur_h_, post_[2].srv, nullptr, c0, c1, c2, c3);
-            post_fullscreen_pass(ctx, post_[2].rtv, post_ps_shadow_blur_v_, post_[free_rt].srv, nullptr, c0, c1, c2, c3);
+            post_fullscreen_pass(ctx, post_[free_rt].rtv, post_ps_shadow_blur_h_, post_[2].srv, nullptr, c0, c1, c2, c3, post_sampler_);
+            post_fullscreen_pass(ctx, post_[2].rtv, post_ps_shadow_blur_v_, post_[free_rt].srv, nullptr, c0, c1, c2, c3, post_sampler_);
         }
     }
 

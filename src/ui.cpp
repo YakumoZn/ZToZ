@@ -91,6 +91,7 @@ bool ui_init(HWND hwnd, ID3D11Device* dev, ID3D11DeviceContext* ctx) {
     ImGui::StyleColorsDark();
 
     ImGuiIO& io = ImGui::GetIO();
+    io.ConfigDragClickToInputText = true;   // Drag/Slider 轻点不拖直接原位数字输入
     io.ConfigFlags |= ImGuiConfigFlags_DockingEnable | ImGuiConfigFlags_ViewportsEnable;
     io.IniFilename = "z2z_layout.ini";   // 布局保存（程序目录，纯 ASCII）
     if (io.ConfigFlags & ImGuiConfigFlags_ViewportsEnable) {
@@ -314,7 +315,7 @@ void build_scenes_panel(UIState& st, SceneCollection& collection, CompositionCom
 
     // 场景集合导出/导入（.z2z 工程）
     ImGui::Separator();
-    if (ImGui::Button(tr("project.save"))) {
+    if (ImGui::Button(tr("project.save"), ImVec2(-1.0f, 0.0f))) {
         wchar_t path[MAX_PATH] = {};
         OPENFILENAMEW ofn{};
         ofn.lStructSize = sizeof(ofn); ofn.hwndOwner = g_hwnd;
@@ -329,8 +330,7 @@ void build_scenes_panel(UIState& st, SceneCollection& collection, CompositionCom
             else std::printf("[ui] save project failed\n");
         }
     }
-    ImGui::SameLine();
-    if (ImGui::Button(tr("project.load"))) {
+    if (ImGui::Button(tr("project.load"), ImVec2(-1.0f, 0.0f))) {
         wchar_t path[MAX_PATH] = {};
         OPENFILENAMEW ofn{};
         ofn.lStructSize = sizeof(ofn); ofn.hwndOwner = g_hwnd;
@@ -417,6 +417,9 @@ void build_controls_panel(Recorder& recorder, VcamOutput& vcam, Streamer& stream
                           AppSettings& settings, UIState& st,
                           ID3D11Texture2D* scene_tex, const Scene* scene, int canvas_w, int canvas_h) {
     ImGui::Begin(win_title("panel.controls", "PanelControls").c_str(), &st.show_controls);
+    // 控制面板固定高度：压缩按钮内边距与行距，四路输出（含回放）开启时也不产生纵向滚动条。
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(ImGui::GetStyle().FramePadding.x, 3.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, 3.0f));
 
     if (!recorder.recording()) {
         if (ImGui::Button(tr("rec.start"), ImVec2(-1.0f, 0.0f))) ui_action_toggle_record(st, settings, recorder, scene);
@@ -541,6 +544,7 @@ void build_controls_panel(Recorder& recorder, VcamOutput& vcam, Streamer& stream
         st.settings_backup = settings;
         st.show_settings = true;
     }
+    ImGui::PopStyleVar(2);
     ImGui::End();
 }
 
@@ -731,21 +735,21 @@ static void build_status_bar(const SceneCollection& collection, const Recorder& 
             ImGui::SameLine();
             int secs = (int)recorder.elapsed_seconds();
             int hh = secs / 3600, mm = (secs % 3600) / 60, ss = secs % 60;
-            ImGui::TextColored(ImVec4(1.0f, 0.25f, 0.25f, 1.0f), "REC %02d:%02d:%02d", hh, mm, ss);
+            ImGui::TextColored(ImVec4(1.0f, 0.25f, 0.25f, 1.0f), "%s %02d:%02d:%02d", tr("status.rec"), hh, mm, ss);
         } else {
             ImGui::TextDisabled("%s", tr("status.idle"));
         }
         ImGui::SameLine();
         if (vcam.running())
-            ImGui::TextColored(ImVec4(0.35f, 1.0f, 0.45f, 1.0f), "VCAM");
+            ImGui::TextColored(ImVec4(0.35f, 1.0f, 0.45f, 1.0f), "%s", tr("settings.vcam"));
         else
-            ImGui::TextDisabled("VCAM");
+            ImGui::TextDisabled("%s", tr("settings.vcam"));
         ImGui::SameLine();
         if (replay_enabled) {
             if (replay.running())
-                ImGui::TextColored(ImVec4(0.35f, 0.75f, 1.0f, 1.0f), "REPLAY");
+                ImGui::TextColored(ImVec4(0.35f, 0.75f, 1.0f, 1.0f), "%s", tr("diag.label_replay"));
             else
-                ImGui::TextDisabled("REPLAY");
+                ImGui::TextDisabled("%s", tr("diag.label_replay"));
             ImGui::SameLine();
         }
         {
@@ -753,7 +757,8 @@ static void build_status_bar(const SceneCollection& collection, const Recorder& 
             if (ss == StreamState::Live) {
                 int secs = (int)streamer.elapsed_seconds();
                 int hh = secs / 3600, mm = (secs % 3600) / 60, ss2 = secs % 60;
-                ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.15f, 1.0f), "\xE2\x97\x8F LIVE %02d:%02d:%02d", hh, mm, ss2);
+                ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.15f, 1.0f), "%s %s %02d:%02d:%02d",
+                                   "\xE2\x97\x8F", tr("diag.label_streaming"), hh, mm, ss2);
                 if (streamer.dropped_frames() > 0) {
                     ImGui::SameLine();
                     ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.3f, 1.0f), "%s",
@@ -762,11 +767,11 @@ static void build_status_bar(const SceneCollection& collection, const Recorder& 
             } else if (ss == StreamState::Connecting) {
                 ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.3f, 1.0f), "%s...", tr("stream.connecting"));
             } else {
-                ImGui::TextDisabled("LIVE");
+                ImGui::TextDisabled("%s", tr("diag.label_streaming"));
             }
         }
         ImGui::SameLine();
-        ImGui::Text("%.1f FPS", s_fps);
+        ImGui::Text("%.1f %s", s_fps, tr("settings.fps"));
     }
     ImGui::End();
 }
@@ -997,9 +1002,9 @@ static void build_ffmpeg_missing_modal(UIState& st, AppSettings& settings) {
             if (ImGui::Button(tr("ffmpeg.cancel"), ImVec2(120, 0))) cancel_ffmpeg_install();
         } else if (fs.status == 3) {
             ImGui::Text("%s", tr("ffmpeg.done"));
-            if (ImGui::Button(tr("rec.start"), ImVec2(140, 0))) { st.show_ffmpeg_modal = false; }
         } else if (fs.status == 4) {
             ImGui::TextColored(ImVec4(1, 0.3f, 0.3f, 1), "%s", tr("ffmpeg.failed"));
+            if (!fs.error.empty()) ImGui::TextWrapped("%s", fs.error.c_str());
             if (ImGui::Button(tr("ffmpeg.download"), ImVec2(160, 0))) start_ffmpeg_install();
             ImGui::SameLine();
             if (ImGui::Button(tr("ffmpeg.browse"), ImVec2(160, 0))) {
@@ -1008,7 +1013,10 @@ static void build_ffmpeg_missing_modal(UIState& st, AppSettings& settings) {
                 ofn.lpstrFile = buf; ofn.nMaxFile = MAX_PATH;
                 ofn.lpstrFilter = L"ffmpeg.exe\0ffmpeg.exe\0\0";
                 ofn.Flags = OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
-                if (GetOpenFileNameW(&ofn)) settings.ffmpeg_path = utf8_from_wide(buf);
+                if (GetOpenFileNameW(&ofn)) {
+                    settings.ffmpeg_path = utf8_from_wide(buf);
+                    save_settings(settings, settings_path().c_str());
+                }
             }
         } else {
             if (ImGui::Button(tr("ffmpeg.download"), ImVec2(200, 0))) start_ffmpeg_install();
@@ -1085,65 +1093,6 @@ static void setup_default_dock_layout(ImGuiID dockspace_id, const ImVec2& size) 
     ImGui::DockBuilderDockWindow(win_title("panel.mixer", "PanelMixer").c_str(), mixer_id);
     ImGui::DockBuilderDockWindow(win_title("panel.controls", "PanelControls").c_str(), controls_id);
     ImGui::DockBuilderFinish(dockspace_id);
-}
-
-// ---- 全局屏幕吸管取色（色度键效果）----
-static void handle_eyedropper(UIState& st, SceneCollection& collection, CompositionCommandQueue& queue) {
-    if (!st.eyedropper_active) return;
-    Scene* scene = collection.active();
-    if (!scene) { st.eyedropper_active = false; return; }
-    auto l = scene->layer(st.eyedropper_layer);
-    LayerEffect* e = l ? l->find_effect(EffectType::ChromaKey) : nullptr;
-    if (!e) { st.eyedropper_active = false; return; }   // 图层/效果已删 → 安全退出
-
-    // 读取鼠标下 1 像素（读完立即 ReleaseDC；CLR_INVALID 保持上一采样色）
-    POINT pt{}; GetCursorPos(&pt);
-    HDC hdc = GetDC(nullptr);
-    COLORREF c = hdc ? GetPixel(hdc, pt.x, pt.y) : CLR_INVALID;
-    if (hdc) ReleaseDC(nullptr, hdc);
-    if (c != CLR_INVALID) {
-        st.eyedropper_cur[0] = (float)GetRValue(c) / 255.0f;
-        st.eyedropper_cur[1] = (float)GetGValue(c) / 255.0f;
-        st.eyedropper_cur[2] = (float)GetBValue(c) / 255.0f;
-    }
-    // 实时预览（直接改场景，确认前不入 Undo）
-    e->chroma_key.key_color[0] = st.eyedropper_cur[0];
-    e->chroma_key.key_color[1] = st.eyedropper_cur[1];
-    e->chroma_key.key_color[2] = st.eyedropper_cur[2];
-
-    ImGui::BeginTooltip();
-    ImGui::ColorButton("##ec", ImVec4(st.eyedropper_cur[0], st.eyedropper_cur[1], st.eyedropper_cur[2], 1.0f), 0, ImVec2(18, 18));
-    ImGui::SameLine();
-    ImGui::Text("%s  RGB(%d, %d, %d)", tr("eyedropper.tip"),
-                (int)(st.eyedropper_cur[0] * 255.0f), (int)(st.eyedropper_cur[1] * 255.0f), (int)(st.eyedropper_cur[2] * 255.0f));
-    ImGui::EndTooltip();
-
-    bool lb = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
-    bool rb = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
-    bool esc = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
-    if (st.eyedropper_skip_click) {
-        st.eyedropper_skip_click = false;
-        if (lb) return;   // 跳过触发按钮当帧的左键按下沿，防误确认
-    }
-    if (lb) {
-        // 确认：先还原原色（让 drain_into 快照捕获原始值）再推命令
-        e->chroma_key.key_color[0] = st.eyedropper_orig[0];
-        e->chroma_key.key_color[1] = st.eyedropper_orig[1];
-        e->chroma_key.key_color[2] = st.eyedropper_orig[2];
-        CompositionCommand c; c.type = CompositionCommand::Type::UpdateLayerEffect;
-        c.layer = st.eyedropper_layer; c.effect_instance = st.eyedropper_effect;
-        c.effect_data = *e;   // 完整快照（含 enabled）
-        c.effect_data.chroma_key.key_color[0] = st.eyedropper_cur[0];
-        c.effect_data.chroma_key.key_color[1] = st.eyedropper_cur[1];
-        c.effect_data.chroma_key.key_color[2] = st.eyedropper_cur[2];
-        queue.push(c);
-        st.eyedropper_active = false;
-    } else if (rb || esc) {
-        e->chroma_key.key_color[0] = st.eyedropper_orig[0];
-        e->chroma_key.key_color[1] = st.eyedropper_orig[1];
-        e->chroma_key.key_color[2] = st.eyedropper_orig[2];
-        st.eyedropper_active = false;
-    }
 }
 
 static std::string diag_server_host(const std::string& url) {
@@ -1233,14 +1182,14 @@ static void build_diagnostics_window(UIState& st, const SceneCollection& collect
 
     const std::string summary = diag_build_summary(info, settings.rtmp_key);
 
-    ImGui::BeginChild("##diag_summary", ImVec2(0.0f, 210.0f), true);
+    ImGui::BeginChild("##diag_summary", ImVec2(0.0f, 210.0f), ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar);
     ImGui::TextUnformatted(summary.c_str());
     ImGui::EndChild();
 
     ImGui::Separator();
     ImGui::TextUnformatted(tr("diag.recent_logs"));
     const float footer_h = ImGui::GetFrameHeightWithSpacing() + 8.0f;
-    ImGui::BeginChild("##diag_logs", ImVec2(0.0f, -footer_h), true);
+    ImGui::BeginChild("##diag_logs", ImVec2(0.0f, -footer_h), ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar);
     // 上一帧位于底部（含首次打开）时，本次追加后自动跟随最新日志；用户上翻后不抢滚动。
     const bool follow_latest = (ImGui::GetScrollMaxY() - ImGui::GetScrollY()) <= 2.0f;
     const std::vector<std::string> logs = diag_logs_snapshot();
@@ -1384,6 +1333,7 @@ void ui_build(UIState& st, SceneCollection& collection, CompositionCommandQueue&
         ImGui::End();
     }
 
+    ui_settings_set_replay_running(replay.running());
     build_settings_modal(st, settings, recorder, vcam, streamer, scene, update_info);
     build_comp_modal(st, collection, queue, recorder);
     build_rename_scene_modal(st, queue);
@@ -1391,7 +1341,6 @@ void ui_build(UIState& st, SceneCollection& collection, CompositionCommandQueue&
     build_rec_error_modal(st);
     build_ffmpeg_missing_modal(st, settings);
     build_vcam_reg_modal(st, vcam);
-    handle_eyedropper(st, collection, queue);
     build_diagnostics_window(st, collection, recorder, vcam, streamer, replay, settings,
                              canvas_w, canvas_h, canvas_fps);
 

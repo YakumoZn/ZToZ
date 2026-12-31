@@ -325,9 +325,13 @@ bool Recorder::start(const wchar_t* path, const AppSettings& settings) {
         return true;
     }
 
+    if (!dev_ || settings.canvas_width <= 0 || settings.canvas_height <= 0) {
+        last_error_ = "invalid canvas size/device";
+        return false;
+    }
     width_ = (UINT)settings.canvas_width;
     height_ = (UINT)settings.canvas_height;
-    fps_ = settings.fps;
+    fps_ = settings.fps > 0 ? settings.fps : 60;
 
     D3D11_TEXTURE2D_DESC td{};
     td.Width = width_; td.Height = height_; td.MipLevels = 1; td.ArraySize = 1;
@@ -416,6 +420,10 @@ void Recorder::capture_frame(ID3D11DeviceContext* ctx, ID3D11Texture2D* scene_te
 
     // 固定节拍器：高刷屏下只在 1/fps 时间片捕获视频
     if (now < next_capture_) return;
+    if (!ctx || !scene_tex || !staging_[0] || !staging_[1]) return;
+    D3D11_TEXTURE2D_DESC sd{};
+    scene_tex->GetDesc(&sd);
+    if (sd.Width != width_ || sd.Height != height_ || sd.Format != DXGI_FORMAT_R8G8B8A8_UNORM) return;   // 画布/录制分辨率不一致安全跳过
 
     int prev = 1 - cur_;
     ctx->CopyResource(staging_[cur_], scene_tex);
@@ -488,6 +496,9 @@ std::wstring make_recording_path(const AppSettings& s) {
 bool save_screenshot_png(ID3D11DeviceContext* ctx, ID3D11Texture2D* scene_tex,
                          UINT w, UINT h, const wchar_t* path) {
     if (!ctx || !scene_tex || w == 0 || h == 0) return false;
+    D3D11_TEXTURE2D_DESC sd{};
+    scene_tex->GetDesc(&sd);
+    if (sd.Width != w || sd.Height != h || sd.Format != DXGI_FORMAT_R8G8B8A8_UNORM) return false;   // 截屏目标与 scene_tex 实际尺寸不符时安全失败
 
     ID3D11Device* dev = nullptr;
     ctx->GetDevice(&dev);

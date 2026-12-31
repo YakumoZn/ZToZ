@@ -418,6 +418,11 @@ bool ReplayBuffer::start(const AppSettings& s) {
             return false;
         }
     }
+    if (!staging_) {
+        last_error_ = "replay staging create failed";
+        release_writer();
+        return false;
+    }
 
     { std::lock_guard<std::mutex> lk(mtx_); init_segment_.clear(); ring_.clear(); ring_bytes_ = 0; }
     parse_buf_.clear(); pending_moof_.clear(); pending_moof_off_ = 0; stream_bytes_ = 0;
@@ -427,7 +432,14 @@ bool ReplayBuffer::start(const AppSettings& s) {
     next_capture_ = std::chrono::steady_clock::now();
     start_time_ = std::chrono::steady_clock::now();
     running_ = true;
-    thread_ = std::thread(&ReplayBuffer::writer_loop, this);
+    try {
+        thread_ = std::thread(&ReplayBuffer::writer_loop, this);
+    } catch (...) {
+        running_ = false;
+        release_writer();
+        last_error_ = "failed to start replay thread";
+        return false;
+    }
     std::printf("[replay] buffer started (%ds)\n", replay_seconds_);
     return true;
 }

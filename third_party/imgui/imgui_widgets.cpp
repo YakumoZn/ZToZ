@@ -3393,6 +3393,8 @@ bool ImGui::SliderScalar(const char* label, ImGuiDataType data_type, void* p_dat
     const ImRect total_bb(frame_bb.Min, frame_bb.Max + ImVec2(label_size.x > 0.0f ? style.ItemInnerSpacing.x + label_size.x : 0.0f, 0.0f));
 
     const bool temp_input_allowed = (flags & ImGuiSliderFlags_NoInput) == 0;
+    const bool click_or_drag_to_input = g.IO.ConfigDragClickToInputText && temp_input_allowed;
+    const float slider_drag_threshold = g.IO.MouseDragThreshold * DRAG_MOUSE_THRESHOLD_FACTOR;
     ItemSize(total_bb, style.FramePadding.y);
     if (!ItemAdd(total_bb, id, &frame_bb, temp_input_allowed ? ImGuiItemFlags_Inputable : 0))
         return false;
@@ -3405,14 +3407,25 @@ bool ImGui::SliderScalar(const char* label, ImGuiDataType data_type, void* p_dat
     bool temp_input_is_active = temp_input_allowed && TempInputIsActive(id);
     if (!temp_input_is_active)
     {
-        // Tabbing or Ctrl+Click on Slider turns it into an input box
+        // Tabbing or Ctrl+Click on Slider turns it into an input box. Double-click is also input-only.
         const bool clicked = hovered && IsMouseClicked(0, ImGuiInputFlags_None, id);
-        const bool make_active = (clicked || g.NavActivateId == id);
-        if (make_active && clicked)
+        const bool double_clicked = click_or_drag_to_input && hovered && g.IO.MouseClickedCount[0] == 2 && TestKeyOwner(ImGuiKey_MouseLeft, id);
+        const bool make_active = (clicked || double_clicked || g.NavActivateId == id);
+        if (make_active && (clicked || double_clicked))
             SetKeyOwner(ImGuiKey_MouseLeft, id);
         if (make_active && temp_input_allowed)
-            if ((clicked && g.IO.KeyCtrl) || (g.NavActivateId == id && (g.NavActivateFlags & ImGuiActivateFlags_PreferInput)))
+            if ((clicked && g.IO.KeyCtrl) || double_clicked || (g.NavActivateId == id && (g.NavActivateFlags & ImGuiActivateFlags_PreferInput)))
                 temp_input_is_active = true;
+
+        // Click-or-drag: a simple press-release without moving becomes an inline numeric input.
+        // SliderBehavior() is intentionally not called yet, so the value cannot jump on mouse-down.
+        if (click_or_drag_to_input && !temp_input_is_active && g.ActiveId == id && g.ActiveIdSource == ImGuiInputSource_Mouse &&
+            hovered && g.IO.MouseReleased[0] && !IsMouseDragPastThreshold(0, slider_drag_threshold))
+        {
+            g.NavActivateId = id;
+            g.NavActivateFlags = ImGuiActivateFlags_PreferInput;
+            temp_input_is_active = true;
+        }
 
         // Store initial value (not used by main lib but available as a convenience but some mods e.g. to revert)
         if (make_active)
@@ -3429,8 +3442,15 @@ bool ImGui::SliderScalar(const char* label, ImGuiDataType data_type, void* p_dat
 
     if (temp_input_is_active)
     {
-        // Only clamp Ctrl+Click input when ImGuiSliderFlags_ClampOnInput is set (generally via ImGuiSliderFlags_AlwaysClamp)
-        const bool clamp_enabled = (flags & ImGuiSliderFlags_ClampOnInput) != 0; // Don't use TempInputIsClampEnabled()
+        // A fast second click of a double-click can land on the inline input that the first release just opened.
+        // Consume that click so the input never deactivates or loses its numeric selection.
+        if (click_or_drag_to_input && g.IO.MouseClicked[0] && g.IO.MouseClickedCount[0] >= 2)
+        {
+            g.IO.MouseClicked[0] = false;
+            g.IO.MouseClickedCount[0] = 1;
+        }
+        // Click-or-drag input is clamped to the slider range; the historical flag-driven clamp applies when the option is off.
+        const bool clamp_enabled = (flags & ImGuiSliderFlags_ClampOnInput) != 0 || click_or_drag_to_input;
         return TempInputScalar(frame_bb, id, label, data_type, p_data, format, clamp_enabled ? p_min : NULL, clamp_enabled ? p_max : NULL);
     }
 
@@ -3443,10 +3463,34 @@ bool ImGui::SliderScalar(const char* label, ImGuiDataType data_type, void* p_dat
     RenderFrameBorder(frame_bb.Min, frame_bb.Max, g.Style.FrameRounding);
 
     // Slider behavior
+    // Click-or-drag: while the mouse is held below the drag threshold, do not run SliderBehavior with ActiveId.
+    // Temporarily hide ActiveId only for computing the current grab rectangle, then remember the press offset so
+    // the first real drag frame starts from the original press point instead of jumping on mouse-down.
     ImRect grab_bb;
-    const bool value_changed = SliderBehavior(frame_bb, id, data_type, p_data, p_min, p_max, format, flags, &grab_bb);
-    if (value_changed)
-        MarkItemEdited(id);
+    bool value_changed = false;
+    const bool click_or_drag_pending = click_or_drag_to_input && g.ActiveId == id && g.ActiveIdSource == ImGuiInputSource_Mouse &&
+        g.IO.MouseDown[0] && !IsMouseDragPastThreshold(0, slider_drag_threshold);
+    if (click_or_drag_pending)
+    {
+        const ImGuiID active_id = g.ActiveId;
+        g.ActiveId = 0;
+        SliderBehavior(frame_bb, id, data_type, p_data, p_min, p_max, format, flags, &grab_bb);
+        g.ActiveId = active_id;
+
+        const ImGuiAxis axis = (flags & ImGuiSliderFlags_Vertical) ? ImGuiAxis_Y : ImGuiAxis_X;
+        const float mouse_pos = g.IO.MouseClickedPos[0][axis];
+        const float grab_pos = (axis == ImGuiAxis_X) ? (grab_bb.Min.x + grab_bb.Max.x) * 0.5f : (grab_bb.Min.y + grab_bb.Max.y) * 0.5f;
+        const float grab_sz = (axis == ImGuiAxis_X) ? (grab_bb.Max.x - grab_bb.Min.x) : (grab_bb.Max.y - grab_bb.Min.y);
+        const bool clicked_around_grab = (mouse_pos >= grab_pos - grab_sz * 0.5f - 1.0f) && (mouse_pos <= grab_pos + grab_sz * 0.5f + 1.0f);
+        const bool is_floating_point = (data_type == ImGuiDataType_Float) || (data_type == ImGuiDataType_Double);
+        g.SliderGrabClickOffset = (clicked_around_grab && is_floating_point) ? mouse_pos - grab_pos : 0.0f;
+    }
+    else
+    {
+        value_changed = SliderBehavior(frame_bb, id, data_type, p_data, p_min, p_max, format, flags, &grab_bb);
+        if (value_changed)
+            MarkItemEdited(id);
+    }
 
     // Render grab
     if (grab_bb.Max.x > grab_bb.Min.x)

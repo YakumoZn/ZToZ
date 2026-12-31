@@ -10,14 +10,16 @@ namespace z2z {
 
 namespace {
 
-void create_staging(ID3D11Device* dev, UINT w, UINT h, ID3D11Texture2D** out) {
+bool create_staging(ID3D11Device* dev, UINT w, UINT h, ID3D11Texture2D** out) {
+    if (!dev || !out || w == 0 || h == 0) return false;
+    *out = nullptr;
     D3D11_TEXTURE2D_DESC td{};
     td.Width = w; td.Height = h; td.MipLevels = 1; td.ArraySize = 1;
     td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     td.SampleDesc.Count = 1;
     td.Usage = D3D11_USAGE_STAGING;
     td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-    dev->CreateTexture2D(&td, nullptr, out);
+    return SUCCEEDED(dev->CreateTexture2D(&td, nullptr, out)) && *out;
 }
 
 } // namespace
@@ -288,8 +290,14 @@ bool MfRecorder::start(const wchar_t* path, const AppSettings& eff) {
 
     // 双缓冲 staging
     for (int i = 0; i < 2; ++i) { if (staging_[i]) { staging_[i]->Release(); staging_[i] = nullptr; } }
-    create_staging(dev_, width_, height_, &staging_[0]);
-    create_staging(dev_, width_, height_, &staging_[1]);
+    if (!create_staging(dev_, width_, height_, &staging_[0]) ||
+        !create_staging(dev_, width_, height_, &staging_[1])) {
+        for (int i = 0; i < 2; ++i) { if (staging_[i]) { staging_[i]->Release(); staging_[i] = nullptr; } }
+        last_error_ = "create staging texture failed";
+        std::printf("[mf] %s\n", last_error_.c_str());
+        release_writer();
+        return false;
+    }
 
     { std::lock_guard<std::mutex> lk(vq_mtx_); video_q_.clear(); }
     { std::lock_guard<std::mutex> lk(aq_mtx_); audio_q_.clear(); }
@@ -321,7 +329,17 @@ bool MfRecorder::start(const wchar_t* path, const AppSettings& eff) {
     }
 
     running_ = true;
-    writer_thread_ = std::thread(&MfRecorder::writer_loop, this);
+    try {
+        writer_thread_ = std::thread(&MfRecorder::writer_loop, this);
+    } catch (...) {
+        running_ = false;
+        started_ = false;
+        release_writer();
+        DeleteFileW((exe_dir() + L"\\.z2z_rec_active").c_str());
+        last_error_ = "failed to start writer thread";
+        std::printf("[mf] %s\n", last_error_.c_str());
+        return false;
+    }
     std::printf("[mf] recording started: sink=%s enc=%s %dx%d@%d %dkbps\n",
                 sink_is_fmp4_ ? "fMP4" : "URL-fallback",
                 hw_used ? "hardware" : "software",
@@ -376,7 +394,10 @@ void MfRecorder::capture_frame(ID3D11DeviceContext* ctx, ID3D11Texture2D* scene_
     if (!started_ || paused_) return;
     auto now = std::chrono::steady_clock::now();
     if (now < next_capture_) return;   // 固定节拍器
-    if (!ctx || !scene_tex) return;
+    if (!ctx || !scene_tex || !staging_[0] || !staging_[1]) return;
+    D3D11_TEXTURE2D_DESC sd{};
+    scene_tex->GetDesc(&sd);
+    if (sd.Width != width_ || sd.Height != height_ || sd.Format != DXGI_FORMAT_R8G8B8A8_UNORM) return;   // 运行期画布尺寸/格式不符绝不 CopyResource
 
     int prev = 1 - cur_;
     ctx->CopyResource(staging_[cur_], scene_tex);

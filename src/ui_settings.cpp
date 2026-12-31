@@ -11,6 +11,12 @@
 
 namespace z2z {
 
+static bool g_settings_replay_running = false;
+
+void ui_settings_set_replay_running(bool running) {
+    g_settings_replay_running = running;
+}
+
 // 应用到系统（录制中锁定/隐藏窗口）
 static void apply_settings(const AppSettings& s) {
     SetWindowDisplayAffinity(g_hwnd, s.hide_from_capture ? WDA_EXCLUDEFROMCAPTURE : WDA_NONE);
@@ -158,9 +164,10 @@ static void draw_hotkeys_tab(UIState& st, AppSettings& settings) {
                 if (ImGui::SmallButton(tr("hotkey.set_default"))) { g_hotkeys.reset_entry(e.id); g_hotkeys_dirty = true; }
                 if (is_default) ImGui::EndDisabled();
                 ImGui::SameLine();
-                if (e.vk == 0) ImGui::BeginDisabled();
+                const bool clear_disabled = (e.vk == 0);
+                if (clear_disabled) ImGui::BeginDisabled();
                 if (ImGui::SmallButton(tr("hotkey.clear"))) { g_hotkeys.clear_entry(e.id); g_hotkeys_dirty = true; }
-                if (e.vk == 0) ImGui::EndDisabled();
+                if (clear_disabled) ImGui::EndDisabled();
                 ImGui::PopStyleColor(2);
             }
             ImGui::PopID();
@@ -196,11 +203,12 @@ void build_settings_modal(UIState& st, AppSettings& settings, Recorder& recorder
                           const Scene* scene, const std::shared_ptr<UpdateInfo>& update_info) {
     if (!st.show_settings) return;
     bool open = true;
-    ImGui::SetNextWindowSize(ImVec2(760, 520), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowSizeConstraints(ImVec2(760, 500), ImVec2(FLT_MAX, FLT_MAX));
+    ImGui::SetNextWindowSize(ImVec2(860, 520), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSizeConstraints(ImVec2(860, 500), ImVec2(FLT_MAX, FLT_MAX));
     if (ImGui::Begin(win_title("settings.title", "SettingsWindow").c_str(), &open,
                      ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoCollapse)) {
-        bool recording = recorder.recording();
+        const bool recording = recorder.recording();
+        const bool output_locked = recording || vcam.running() || streamer.streaming() || g_settings_replay_running;
 
         const float footer_h = 40.0f;   // 底部 确定/取消/应用 栏
         float content_h = ImGui::GetContentRegionAvail().y - footer_h;
@@ -226,7 +234,7 @@ void build_settings_modal(UIState& st, AppSettings& settings, Recorder& recorder
         ImGui::BeginChild("##content", ImVec2(ImGui::GetContentRegionAvail().x, content_h));
         if (st.settings_page != 6) {
         if (ImGui::BeginTable("##settings_tbl", 2, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_NoSavedSettings)) {
-            ImGui::TableSetupColumn("##lbl", ImGuiTableColumnFlags_WidthFixed, 175.0f);
+            ImGui::TableSetupColumn("##lbl", ImGuiTableColumnFlags_WidthFixed, 320.0f);
             ImGui::TableSetupColumn("##ctl", ImGuiTableColumnFlags_WidthStretch);
 
             if (st.settings_page == 0) {
@@ -241,12 +249,13 @@ void build_settings_modal(UIState& st, AppSettings& settings, Recorder& recorder
 
                 UpdateInfo::State up = update_info ? update_info->snapshot() : UpdateInfo::State{};
                 prop_cell(tr("settings.check_now"));
-                if (up.checking) ImGui::BeginDisabled();
+                const bool checking_now = up.checking;
+                if (checking_now) ImGui::BeginDisabled();
                 if (ImGui::Button(tr("settings.check_now_btn"))) {
                     st.update_seen = true;   // 手动结果由设置页内联展示，不再弹全局更新弹窗
                     check_for_updates_async(update_info, kAppVersion, settings.ignored_update_version, true);
                 }
-                if (up.checking) ImGui::EndDisabled();
+                if (checking_now) ImGui::EndDisabled();
 
                 prop_cell(tr("settings.check_status"));
                 if (up.checking) {
@@ -284,7 +293,8 @@ void build_settings_modal(UIState& st, AppSettings& settings, Recorder& recorder
                 ImGui::Checkbox("##snap2d", &settings.snap_2d);
 
                 prop_cell(tr("settings.snap_distance"));
-                if (!settings.snap_2d) ImGui::BeginDisabled();
+                const bool snap_disabled = !settings.snap_2d;
+                if (snap_disabled) ImGui::BeginDisabled();
                 ImGui::SetNextItemWidth(120.0f);
                 float snapd = settings.snap_distance_px;
                 if (ImGui::InputFloat("##snapd", &snapd, 1.0f, 1.0f, "%.1f px")) {
@@ -292,34 +302,38 @@ void build_settings_modal(UIState& st, AppSettings& settings, Recorder& recorder
                     if (snapd > 100.0f) snapd = 100.0f;
                     settings.snap_distance_px = snapd;
                 }
-                if (!settings.snap_2d) ImGui::EndDisabled();
+                if (snap_disabled) ImGui::EndDisabled();
             } else if (st.settings_page == 1) {
                 if (recording) {
-                    ImGui::TextColored(ImVec4(1, 0.3f, 0.3f, 1), "%s", tr("settings.recording_locked"));
-                } else {
-                    prop_cell(tr("settings.follow_scene"));
-                    ImGui::Checkbox("##follow", &settings.follow_scene_resolution);
-                    bool follow = settings.follow_scene_resolution;
-                    if (follow) ImGui::BeginDisabled();
-                    prop_cell(tr("settings.canvas"));
-                    const char* presets[] = {"1280x720", "1920x1080", "2560x1440"};
-                    int pidx = 0;
-                    if (settings.canvas_width == 1920 && settings.canvas_height == 1080) pidx = 1;
-                    else if (settings.canvas_width == 2560 && settings.canvas_height == 1440) pidx = 2;
-                    if (ImGui::Combo("##canvas", &pidx, presets, 3)) {
-                        if (pidx == 0) { settings.canvas_width = 1280; settings.canvas_height = 720; }
-                        else if (pidx == 1) { settings.canvas_width = 1920; settings.canvas_height = 1080; }
-                        else { settings.canvas_width = 2560; settings.canvas_height = 1440; }
-                    }
-                    prop_cell(tr("settings.fps"));
-                    const char* fpsv[] = {"30", "60"};
-                    int fidx = (settings.fps == 30) ? 0 : 1;
-                    if (ImGui::Combo("##fps", &fidx, fpsv, 2)) settings.fps = (fidx == 0) ? 30 : 60;
-                    if (follow) ImGui::EndDisabled();
-                    if (follow && scene)
-                        ImGui::TextDisabled("%s: %dx%d @ %d fps", tr("settings.current_scene"),
-                                            scene->width, scene->height, scene->fps);
+                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, 0.3f, 0.3f, 1));
+                    ImGui::TextWrapped("%s", tr("settings.recording_locked"));
+                    ImGui::PopStyleColor();
                 }
+                prop_cell(tr("settings.follow_scene"));
+                if (output_locked) ImGui::BeginDisabled();
+                ImGui::Checkbox("##follow", &settings.follow_scene_resolution);
+                if (output_locked) ImGui::EndDisabled();
+                const bool follow = settings.follow_scene_resolution;
+                const bool res_locked = follow || output_locked;
+                if (res_locked) ImGui::BeginDisabled();
+                prop_cell(tr("settings.canvas"));
+                const char* presets[] = {"1280x720", "1920x1080", "2560x1440"};
+                int pidx = 0;
+                if (settings.canvas_width == 1920 && settings.canvas_height == 1080) pidx = 1;
+                else if (settings.canvas_width == 2560 && settings.canvas_height == 1440) pidx = 2;
+                if (ImGui::Combo("##canvas", &pidx, presets, 3)) {
+                    if (pidx == 0) { settings.canvas_width = 1280; settings.canvas_height = 720; }
+                    else if (pidx == 1) { settings.canvas_width = 1920; settings.canvas_height = 1080; }
+                    else { settings.canvas_width = 2560; settings.canvas_height = 1440; }
+                }
+                prop_cell(tr("settings.fps"));
+                const char* fpsv[] = {"30", "60"};
+                int fidx = (settings.fps == 30) ? 0 : 1;
+                if (ImGui::Combo("##fps", &fidx, fpsv, 2)) settings.fps = (fidx == 0) ? 30 : 60;
+                if (res_locked) ImGui::EndDisabled();
+                if (follow && scene)
+                    ImGui::TextDisabled("%s: %dx%d @ %d %s", tr("settings.current_scene"),
+                                        scene->width, scene->height, scene->fps, tr("settings.fps"));
                 prop_cell(tr("settings.scene_transition"));
                 const char* transitions[] = {tr("settings.transition_none"), tr("settings.transition_fade")};
                 int trans_idx = settings.scene_transition_type == 1 ? 1 : 0;
@@ -415,7 +429,7 @@ void build_settings_modal(UIState& st, AppSettings& settings, Recorder& recorder
                     const BrowserInstallState bs = browser_install_snapshot();
                     if (bs.status == BrowserInstallStatus::Failed && !bs.error.empty()) {
                         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.35f, 0.35f, 1.0f));
-                        ImGui::TextWrapped("browser: %s", bs.error.c_str());
+                        ImGui::TextWrapped("%s %s", tr("browser.install_failed"), bs.error.c_str());
                         ImGui::PopStyleColor();
                     }
 
@@ -437,7 +451,8 @@ void build_settings_modal(UIState& st, AppSettings& settings, Recorder& recorder
                 ImGui::Checkbox("##replayon", &settings.replay_buffer_enabled);
 
                 prop_cell(tr("settings.replay_duration"));
-                if (!settings.replay_buffer_enabled) ImGui::BeginDisabled();
+                const bool replay_disabled = !settings.replay_buffer_enabled;
+                if (replay_disabled) ImGui::BeginDisabled();
                 ImGui::SetNextItemWidth(120.0f);
                 int rbs = settings.replay_buffer_seconds;
                 if (ImGui::InputInt("##replaysec", &rbs, 5, 5)) {
@@ -445,9 +460,9 @@ void build_settings_modal(UIState& st, AppSettings& settings, Recorder& recorder
                     if (rbs > 300) rbs = 300;
                     settings.replay_buffer_seconds = rbs;
                 }
-                if (!settings.replay_buffer_enabled) ImGui::EndDisabled();
+                if (replay_disabled) ImGui::EndDisabled();
             } else if (st.settings_page == 3) {
-                ImGui::TextDisabled("48 kHz, 2ch (stereo)");
+                ImGui::TextDisabled("48 kHz / 2ch");
                 prop_cell(tr("settings.audio_bitrate"));
                 const char* abr[] = {"128", "192", "320"};
                 int aidx = (settings.audio_bitrate_kbps == 128) ? 0 : (settings.audio_bitrate_kbps == 320 ? 2 : 1);
@@ -463,36 +478,38 @@ void build_settings_modal(UIState& st, AppSettings& settings, Recorder& recorder
                 prop_cell(tr("settings.mic_gate"));
                 ImGui::Checkbox("##mgate", &settings.mic_gate_enabled);
                 prop_cell(tr("settings.mic_gate_threshold"));
-                if (!settings.mic_gate_enabled) ImGui::BeginDisabled();
+                const bool gate_disabled = !settings.mic_gate_enabled;
+                if (gate_disabled) ImGui::BeginDisabled();
                 ImGui::SetNextItemWidth(120.0f);
                 float mgt = settings.mic_gate_threshold_db;
                 if (ImGui::InputFloat("##mgatet", &mgt, 1.0f, 1.0f, "%.1f dB")) {
                     if (mgt < -80.0f) mgt = -80.0f; if (mgt > 0.0f) mgt = 0.0f;
                     settings.mic_gate_threshold_db = mgt;
                 }
-                if (!settings.mic_gate_enabled) ImGui::EndDisabled();
+                if (gate_disabled) ImGui::EndDisabled();
 
                 prop_cell(tr("settings.ducking"));
                 ImGui::Checkbox("##duck", &settings.audio_ducking_enabled);
+                const bool duck_disabled = !settings.audio_ducking_enabled;
                 prop_cell(tr("settings.ducking_threshold"));
-                if (!settings.audio_ducking_enabled) ImGui::BeginDisabled();
+                if (duck_disabled) ImGui::BeginDisabled();
                 ImGui::SetNextItemWidth(120.0f);
                 float dth = settings.ducking_threshold_db;
                 if (ImGui::InputFloat("##duckt", &dth, 1.0f, 1.0f, "%.1f dB")) {
                     if (dth < -60.0f) dth = -60.0f; if (dth > 0.0f) dth = 0.0f;
                     settings.ducking_threshold_db = dth;
                 }
-                if (!settings.audio_ducking_enabled) ImGui::EndDisabled();
+                if (duck_disabled) ImGui::EndDisabled();
 
                 prop_cell(tr("settings.ducking_amount"));
-                if (!settings.audio_ducking_enabled) ImGui::BeginDisabled();
+                if (duck_disabled) ImGui::BeginDisabled();
                 ImGui::SetNextItemWidth(120.0f);
                 float dam = settings.ducking_amount_db;
                 if (ImGui::InputFloat("##ducka", &dam, 1.0f, 1.0f, "%.1f dB")) {
                     if (dam < -36.0f) dam = -36.0f; if (dam > 0.0f) dam = 0.0f;
                     settings.ducking_amount_db = dam;
                 }
-                if (!settings.audio_ducking_enabled) ImGui::EndDisabled();
+                if (duck_disabled) ImGui::EndDisabled();
             } else if (st.settings_page == 4) {
                 // 虚拟摄像机：注册状态 + 注册/卸载
                 VcamRegState rs = vcam.check_registration();

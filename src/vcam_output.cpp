@@ -142,6 +142,8 @@ void VcamOutput::rebuild_staging(UINT w, UINT h) {
     for (int i = 0; i < 2; ++i) {
         if (staging_[i]) { staging_[i]->Release(); staging_[i] = nullptr; }
     }
+    sw_ = sh_ = 0;
+    if (!dev_ || w == 0 || h == 0) return;
     D3D11_TEXTURE2D_DESC td{};
     td.Width = w; td.Height = h; td.MipLevels = 1; td.ArraySize = 1;
     td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;   // 与 scene_tex 一致（RGBA）
@@ -150,6 +152,10 @@ void VcamOutput::rebuild_staging(UINT w, UINT h) {
     td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
     for (int i = 0; i < 2; ++i)
         dev_->CreateTexture2D(&td, nullptr, &staging_[i]);
+    if (!staging_[0] || !staging_[1]) {
+        for (int i = 0; i < 2; ++i) { if (staging_[i]) { staging_[i]->Release(); staging_[i] = nullptr; } }
+        return;
+    }
     sw_ = w; sh_ = h;
 }
 
@@ -201,12 +207,15 @@ void VcamOutput::capture_frame(ID3D11DeviceContext* ctx, ID3D11Texture2D* scene_
                                int w, int h, int fps) {
     if (!running_ || !header_ || !ctx || !scene_tex) return;
     if (w <= 0 || h <= 0) return;
+    D3D11_TEXTURE2D_DESC sd{};
+    scene_tex->GetDesc(&sd);
+    const UINT cw = sd.Width, ch = sd.Height;
+    if (cw == 0 || ch == 0 || sd.Format != DXGI_FORMAT_R8G8B8A8_UNORM) return;
 
-    const UINT cw = (UINT)w, ch = (UINT)h;
-
-    // 画布尺寸变化：重建 staging（尺寸与 scene_tex 严格一致，保证 CopyResource 成功）
+    // 画布尺寸变化：按 scene_tex 真实尺寸重建 staging（虚拟摄像机允许热跟随）。
     if (cw != sw_ || ch != sh_) {
         rebuild_staging(cw, ch);
+        if (sw_ != cw || sh_ != ch || !staging_[0] || !staging_[1]) return;
         out_w_ = cw & ~1u;  // 宽高向下取偶
         out_h_ = ch & ~1u;
         if (out_w_ < 2) out_w_ = 2;
@@ -215,6 +224,7 @@ void VcamOutput::capture_frame(ID3D11DeviceContext* ctx, ID3D11Texture2D* scene_
         if (out_h_ > z2z_vcam::kMaxHeight) out_h_ = z2z_vcam::kMaxHeight;
         nv12_.resize((size_t)out_w_ * out_h_ * 3 / 2);
     }
+    if (!staging_[0] || !staging_[1]) return;
 
     // 双缓冲异步读回：本帧 CopyResource 写槽 N，Map 读上一帧已就绪槽 N^1
     const int prev = 1 - cur_;

@@ -42,26 +42,44 @@ struct AudioGateHandler : IEffectHandler {
     }
 
     void process_audio(const LayerEffect& fx, float* s, int frames, int sr, AudioEffectDspState& st) const override {
+        if (!s || frames <= 0 || sr <= 0) return;
         const GateEffectParams& p = fx.gate;
-        float open_db = std::max(p.open_threshold_db, p.close_threshold_db);
-        float attack_coef = std::exp(-1.0f / (0.001f * p.attack_ms * (float)sr));
-        float release_coef = std::exp(-1.0f / (0.001f * p.release_ms * (float)sr));
-        int hold_frames = (int)(0.001f * p.hold_ms * (float)sr);
+        auto finite_or = [](float v, float def) { return std::isfinite(v) ? v : def; };
+        const float close_db = std::clamp(finite_or(p.close_threshold_db, -32.0f), -60.0f, 0.0f);
+        const float open_db = std::max(close_db, std::clamp(finite_or(p.open_threshold_db, -26.0f), -60.0f, 0.0f));
+        const float attack_ms = std::clamp(finite_or(p.attack_ms, 25.0f), 0.0f, 500.0f);
+        const float hold_ms = std::clamp(finite_or(p.hold_ms, 200.0f), 0.0f, 2000.0f);
+        const float release_ms = std::clamp(finite_or(p.release_ms, 150.0f), 0.0f, 2000.0f);
+        auto env_coef = [sr](float ms) -> float {
+            if (ms <= 0.0f) return 0.0f;   // 0ms = 立即响应，避免 1/0
+            return std::exp(-1.0f / (0.001f * ms * (float)sr));
+        };
+        const float attack_coef = env_coef(attack_ms);
+        const float release_coef = env_coef(release_ms);
+        int hold_frames = (int)(0.001f * hold_ms * (float)sr);
+        if (hold_frames < 0) hold_frames = 0;
+        if (!std::isfinite(st.gate_env_db)) st.gate_env_db = -80.0f;
+        if (st.gate_hold_frames < 0) st.gate_hold_frames = 0;
         for (int i = 0; i < frames; ++i) {
-            float peak = std::max(std::fabs(s[i * 2]), std::fabs(s[i * 2 + 1]));
+            float& l = s[i * 2];
+            float& r = s[i * 2 + 1];
+            if (!std::isfinite(l)) l = 0.0f;
+            if (!std::isfinite(r)) r = 0.0f;
+            float peak = std::max(std::fabs(l), std::fabs(r));
             float db = 20.0f * std::log10(peak + 1e-9f);
             if (st.gate_open) {
-                if (db > p.close_threshold_db) st.gate_hold_frames = hold_frames;   // 高于关闭阈值，重置保持
+                if (db > close_db) st.gate_hold_frames = hold_frames;   // 高于关闭阈值，重置保持
                 else if (st.gate_hold_frames > 0) st.gate_hold_frames--;
-                else st.gate_open = false;                                         // 保持耗尽 → 关闭
+                else st.gate_open = false;                              // 保持耗尽 → 关闭
             } else {
-                if (db > open_db) st.gate_open = true;                             // 高于开启阈值 → 打开
+                if (db > open_db) st.gate_open = true;                  // 高于开启阈值 → 打开
             }
             float target_db = st.gate_open ? 0.0f : -80.0f;
             float coef = (target_db > st.gate_env_db) ? attack_coef : release_coef;
             st.gate_env_db = target_db + (st.gate_env_db - target_db) * coef;
+            if (!std::isfinite(st.gate_env_db)) st.gate_env_db = target_db;
             float g = std::pow(10.0f, st.gate_env_db / 20.0f);
-            s[i * 2] *= g; s[i * 2 + 1] *= g;
+            l *= g; r *= g;
         }
     }
 

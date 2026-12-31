@@ -12,6 +12,10 @@ namespace z2z {
 
 struct Vertex { float x, y, z; float u, v; };
 
+// 5A：吸管取色期间临时旁路指定图层的指定色度键效果（仅渲染读取，不改场景数据）。
+void compositor_set_chroma_bypass(LayerId layer, uint64_t effect_instance);
+void compositor_clear_chroma_bypass();
+
 // 分段合成：按 layers 顺序分段，直接在 final_rt 上切换正交/透视矩阵绘制。
 // 修正：不建 world_rt/screen_rt 两个中间 RT，天然支持 [3D段A - 2D遮罩 - 3D段B] 穿插。
 // 嵌套合成：按 SceneId 缓存离屏 RT，渲染父场景前递归把可见嵌套合成渲染到各自离屏纹理。
@@ -53,7 +57,8 @@ private:
                               ID3D11PixelShader* ps,
                               ID3D11ShaderResourceView* srv0, ID3D11ShaderResourceView* srv1,
                               const DirectX::XMFLOAT4& c0, const DirectX::XMFLOAT4& c1,
-                              const DirectX::XMFLOAT4& c2, const DirectX::XMFLOAT4& c3);
+                              const DirectX::XMFLOAT4& c2, const DirectX::XMFLOAT4& c3,
+                              ID3D11SamplerState* sampler);
     // 处理带模糊/投影的图层（含投影对称留白防截断），返回 true 表示已绘制
     bool draw_layer_posted(ID3D11DeviceContext* ctx, ID3D11RenderTargetView* rtv,
                            Scene& scene, const std::shared_ptr<Layer>& l,
@@ -90,7 +95,8 @@ private:
     ID3D11PixelShader*  post_ps_transition_ = nullptr;  // 场景淡入淡出叠画
     ID3D11Buffer*       highlight_cb_ = nullptr;
     ID3D11Buffer*       post_cb_ = nullptr;
-    ID3D11SamplerState* post_sampler_ = nullptr;
+    ID3D11SamplerState* post_sampler_ = nullptr;          // 严格 clamp，preserve_edges=true
+    ID3D11SamplerState* post_sampler_border_ = nullptr;   // 透明 border，preserve_edges=false
 
     // 场景过渡快照（切场景前上一帧）
     ID3D11Texture2D* prev_scene_tex_ = nullptr;

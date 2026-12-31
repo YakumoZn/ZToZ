@@ -272,16 +272,22 @@ void build_layers_panel(UIState& st, Scene& scene, SceneCollection& collection,
                         SourceRegistry& registry,
                         std::vector<ID3D11ShaderResourceView*>& textures) {
     ImGui::Begin(win_title("panel.layers", "PanelLayers").c_str(), &st.show_layers);
+    ui_process_chroma_eyedropper(st, scene, queue, ImGui::GetCurrentContext()->HoveredWindow == nullptr);
 
     const auto& layers = scene.layers();
     if (ImGui::BeginTable("##layers", 6,
                           ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchProp,
                           ImVec2(0.0f, -ImGui::GetFrameHeightWithSpacing() * 2.0f))) {
+        // 锁列按当前语言表头实际宽度留足内边距；多出的宽度从父级列让出，保持名称列宽度不被压缩。
+        const float lock_col_w = ImGui::CalcTextSize(tr("layer.col_lock")).x + 16.0f;
+        const float lock_extra = lock_col_w > 36.0f ? lock_col_w - 36.0f : 0.0f;
+        const float lock_w = 36.0f + lock_extra;
+        const float parent_col_w = 110.0f - lock_extra;
         ImGui::TableSetupColumn(tr("layer.col_name"), ImGuiTableColumnFlags_WidthStretch);
-        ImGui::TableSetupColumn(tr("layer.col_parent"), ImGuiTableColumnFlags_WidthFixed, 110.0f);
+        ImGui::TableSetupColumn(tr("layer.col_parent"), ImGuiTableColumnFlags_WidthFixed, parent_col_w);
         ImGui::TableSetupColumn(tr("layer.col_3d"), ImGuiTableColumnFlags_WidthFixed, 30.0f);
         ImGui::TableSetupColumn(tr("layer.col_vis"), ImGuiTableColumnFlags_WidthFixed, 30.0f);
-        ImGui::TableSetupColumn(tr("layer.col_lock"), ImGuiTableColumnFlags_WidthFixed, 36.0f);
+        ImGui::TableSetupColumn(tr("layer.col_lock"), ImGuiTableColumnFlags_WidthFixed, lock_w);
         ImGui::TableSetupColumn("##ops", ImGuiTableColumnFlags_WidthFixed, 26.0f);
         ImGui::TableSetupScrollFreeze(0, 1);
         ImGui::TableHeadersRow();

@@ -102,7 +102,7 @@ float4 PSMain(VSOut i) : SV_TARGET {
     if (RoundedEnabled != 0) {
         float rw = max(RectSize.x, 1.0), rh = max(RectSize.y, 1.0);
         float radius = min(RoundedParams.x, min(rw, rh) * 0.5);
-        float feather = max(RoundedParams.y, 0.0);
+        float feather = max(RoundedParams.y, 1e-4);   // 0 羽化退化为硬边，避免 smoothstep 等边界退化
         float border = max(RoundedParams.z, 0.0);
         float2 p = i.uv * float2(rw, rh);
         float2 half = float2(rw, rh) * 0.5;
@@ -121,8 +121,8 @@ float4 PSMain(VSOut i) : SV_TARGET {
         float rw = max(RectSize.x, 1.0), rh = max(RectSize.y, 1.0);
         float2 p = (i.uv - 0.5) * float2(rw, rh);
         p -= float2(MaskOffset.x * rw, MaskOffset.y * rh);
-        float hw = rw * 0.5 * MaskParams.z;
-        float hh = rh * 0.5 * MaskParams.w;
+        float hw = max(rw * 0.5 * MaskParams.z, 1e-4);   // 缩放参数为 0/负时仍保持有限 SDF
+        float hh = max(rh * 0.5 * MaskParams.w, 1e-4);
         float dist;
         if (MaskShape == 0) {
             dist = -1e6;
@@ -138,7 +138,7 @@ float4 PSMain(VSOut i) : SV_TARGET {
             float2 q = abs(p) / float2(hw, hh);
             dist = (q.x + q.y - 1.0) * min(hw, hh);
         }
-        float fp = MaskParams.x * min(rw, rh);
+        float fp = max(MaskParams.x * min(rw, rh), 1e-4);
         float m = 1.0 - smoothstep(-fp, fp, dist);
         if (MaskInvert != 0) m = 1.0 - m;
         color *= m;

@@ -95,7 +95,7 @@ void build_mixer_panel(UIState& st, Scene& scene, CompositionCommandQueue& queue
         }
         ImGui::PopID();
     }
-    if (!any) ImGui::TextDisabled("%s", tr("mixer.empty"));
+    if (!any) ImGui::TextWrapped("%s", tr("mixer.empty"));
     ImGui::End();
 }
 

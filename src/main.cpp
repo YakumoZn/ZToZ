@@ -467,6 +467,7 @@ int main() {
 
     // 离屏净画面（画布尺寸来自设置）
     int canvas_w = settings.canvas_width, canvas_h = settings.canvas_height;
+    int canvas_fps = settings.fps;
     ID3D11Texture2D* scene_tex = nullptr;
     ID3D11RenderTargetView* scene_rtv = nullptr;
     ID3D11ShaderResourceView* scene_srv = nullptr;
@@ -673,9 +674,15 @@ int main() {
             eff_w = scene->width; eff_h = scene->height; eff_fps = scene->fps;
         }
 
-        // 画布尺寸变化（录制/回放运行中禁止，防止 scene_tex 尺寸突变）
-        if (!recorder.recording() && !replay.running() && (eff_w != canvas_w || eff_h != canvas_h)) {
-            create_canvas(eff_w, eff_h);
+        // 任一输出运行中冻结画布：禁止重建 scene_tex，并把有效 W/H/FPS 锁到当前实际画布，防止四路 staging 尺寸突变。
+        const bool outputs_running = recorder.recording() || replay.running() || vcam.running() || streamer.streaming();
+        if (!outputs_running) {
+            canvas_fps = eff_fps;
+            if (eff_w != canvas_w || eff_h != canvas_h) create_canvas(eff_w, eff_h);
+        } else {
+            eff_w = canvas_w;
+            eff_h = canvas_h;
+            eff_fps = canvas_fps;
         }
 
         ui_new_frame();

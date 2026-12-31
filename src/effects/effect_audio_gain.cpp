@@ -4,6 +4,7 @@
 #include "imgui.h"
 #include "i18n.h"
 #include <cmath>
+#include <algorithm>
 
 namespace z2z {
 
@@ -35,11 +36,15 @@ struct AudioGainHandler : IEffectHandler {
 
     void process_audio(const LayerEffect& fx, float* s, int frames, int sr, AudioEffectDspState& st) const override {
         (void)sr; (void)st;
-        float g = std::pow(10.0f, fx.gain.gain_db / 20.0f);
-        bool limiter = fx.gain.soft_limiter;
+        if (!s || frames <= 0) return;
+        float db = std::isfinite(fx.gain.gain_db) ? fx.gain.gain_db : 0.0f;
+        db = std::clamp(db, -30.0f, 30.0f);
+        const float g = std::pow(10.0f, db / 20.0f);
+        const bool limiter = fx.gain.soft_limiter;
         for (int i = 0; i < frames * 2; ++i) {
             float v = s[i] * g;
-            if (limiter) v = std::tanh(v);   // 软限幅到 ±1
+            if (!std::isfinite(v)) v = 0.0f;   // 输入/增益异常不得把 NaN/Inf 扩散到整条总线
+            if (limiter) v = std::tanh(v);     // 软限幅到 ±1
             s[i] = v;
         }
     }

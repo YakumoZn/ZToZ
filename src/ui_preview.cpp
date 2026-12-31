@@ -1,4 +1,5 @@
 #include "ui_internal.h"
+#include "compositor.h"
 #include "imgui.h"
 #include <chrono>
 
@@ -341,10 +342,107 @@ static void start_resize(Layer* l, int h) {
     g_resize_active = true;
 }
 
+bool ui_process_chroma_eyedropper(UIState& st, Scene& scene, CompositionCommandQueue& queue, bool allow_confirm) {
+    static uint64_t s_last_pick_frame = 0;
+    static bool s_prev_lb = false, s_prev_rb = false, s_prev_esc = false;
+    const uint64_t frame = ImGui::GetFrameCount();
+    if (s_last_pick_frame == frame) return false;
+    const bool had_gap = s_last_pick_frame != 0 && frame > s_last_pick_frame + 2;
+    s_last_pick_frame = frame;
+
+    // 全局屏幕取色沿用原 GetAsyncKeyState 源，但只取按下沿；悬停/长按绝不确认。
+    const bool lb_now = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+    const bool rb_now = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+    const bool esc_now = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
+    const bool lb = !had_gap && lb_now && !s_prev_lb;
+    const bool rb = !had_gap && rb_now && !s_prev_rb;
+    const bool esc = !had_gap && esc_now && !s_prev_esc;
+    s_prev_lb = lb_now; s_prev_rb = rb_now; s_prev_esc = esc_now;
+
+    if (!st.chroma_pick_active) {
+        compositor_clear_chroma_bypass();
+        return false;
+    }
+
+    auto cancel = [&]() {
+        st.chroma_pick_active = false;
+        st.chroma_pick_skip_click = false;
+        compositor_clear_chroma_bypass();
+        return false;
+    };
+    if (st.camera_selected || st.selected != st.chroma_pick_layer || scene.id != st.chroma_pick_scene)
+        return cancel();
+    auto layer = scene.layer(st.chroma_pick_layer);
+    if (!layer) return cancel();
+    LayerEffect* effect = nullptr;
+    for (auto& e : layer->effects) {
+        if (e.type == EffectType::ChromaKey && e.instance_id == st.chroma_pick_effect) { effect = &e; break; }
+    }
+    if (!effect) return cancel();
+
+    // 取色期始终旁路目标抠像，保证原始颜色留在预览画布。
+    compositor_set_chroma_bypass(layer->id, effect->instance_id);
+
+    // 悬停：只更新预览色，绝不写 effect->chroma_key.key_color。
+    POINT pt{}; GetCursorPos(&pt);
+    HDC hdc = GetDC(nullptr);
+    COLORREF c = hdc ? GetPixel(hdc, pt.x, pt.y) : CLR_INVALID;
+    if (hdc) ReleaseDC(nullptr, hdc);
+    if (c != CLR_INVALID) {
+        st.chroma_pick_cur[0] = (float)GetRValue(c) / 255.0f;
+        st.chroma_pick_cur[1] = (float)GetGValue(c) / 255.0f;
+        st.chroma_pick_cur[2] = (float)GetBValue(c) / 255.0f;
+    }
+
+    ImGui::BeginTooltip();
+    ImGui::ColorButton("##ec", ImVec4(st.chroma_pick_cur[0], st.chroma_pick_cur[1], st.chroma_pick_cur[2], 1.0f),
+                       0, ImVec2(18, 18));
+    ImGui::SameLine();
+    ImGui::Text("%s  RGB(%d, %d, %d)", tr("eyedropper.tip"),
+                (int)(st.chroma_pick_cur[0] * 255.0f),
+                (int)(st.chroma_pick_cur[1] * 255.0f),
+                (int)(st.chroma_pick_cur[2] * 255.0f));
+    ImGui::EndTooltip();
+
+    if (st.chroma_pick_skip_click) {
+        st.chroma_pick_skip_click = false;
+        if (lb) return true;   // 启动按钮那一次左键按下沿，绝不误确认/点透
+    }
+    if (rb || esc) {
+        cancel();
+        return true;   // 取消的那次右键/Esc 不再触发预览区右键运镜或缩放取消
+    }
+    if (lb) {
+        if (!allow_confirm) {
+            // 点击落在其他 ImGui 面板/按钮：按“切换/删除/离开取色”处理，取消且不写入颜色。
+            cancel();
+            return true;
+        }
+        CompositionCommand cmd;
+        cmd.type = CompositionCommand::Type::UpdateLayerEffect;
+        cmd.layer = layer->id;
+        cmd.effect_instance = effect->instance_id;
+        cmd.effect_data = *effect;   // 原 key_color 未被悬停污染，撤销快照即为原色
+        cmd.effect_data.chroma_key.key_color[0] = st.chroma_pick_cur[0];
+        cmd.effect_data.chroma_key.key_color[1] = st.chroma_pick_cur[1];
+        cmd.effect_data.chroma_key.key_color[2] = st.chroma_pick_cur[2];
+        queue.push(cmd);
+        st.chroma_pick_active = false;
+        st.chroma_pick_skip_click = false;
+        compositor_clear_chroma_bypass();
+        return true;   // 本帧左键已消费，阻止预览区继续点选/拖拽
+    }
+    return false;
+}
+
 void build_preview_panel(UIState& st, Scene& scene, CompositionCommandQueue& queue,
                          ID3D11ShaderResourceView* scene_srv, int canvas_w, int canvas_h,
                          const AppSettings& settings) {
     ImGui::Begin(win_title("panel.preview", "PanelPreview").c_str(), &st.show_preview);
+    ImGuiWindow* hovered_window = ImGui::GetCurrentContext()->HoveredWindow;
+    const bool over_other_ui = hovered_window != nullptr && hovered_window != ImGui::GetCurrentWindow();
+    const bool pick_consumed = ui_process_chroma_eyedropper(st, scene, queue, !over_other_ui);
+    const bool pick_blocking = st.chroma_pick_active || pick_consumed;
     if (s_cam_scene != scene.id) {
         s_cam_scene = scene.id;
         s_cam_anim.active = false;
@@ -365,7 +463,7 @@ void build_preview_panel(UIState& st, Scene& scene, CompositionCommandQueue& que
 
         // 3D 相机运镜预设浮条：仅在选中主摄像机/轨道模式时出现
         bool preset_ui = false;
-        if (st.camera_selected) {
+        if (st.camera_selected && !pick_blocking) {
             const char* names[5] = {
                 tr("cam.preset_front"), tr("cam.preset_left34"), tr("cam.preset_right34"),
                 tr("cam.preset_top"), tr("cam.preset_low")
@@ -408,7 +506,7 @@ void build_preview_panel(UIState& st, Scene& scene, CompositionCommandQueue& que
         }
 
         // 左键点选：缩放手柄优先级最高，其次 WYSIWYG 命中
-        if (hovering && !preset_ui && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        if (hovering && !preset_ui && !pick_blocking && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
             ImVec2 m = ImGui::GetMousePos();
             int hh = cur_handle_count > 0 ? hit_resize_handle(m, img_min, img_size, canvas_w, canvas_h, cur_handles, 7.5f) : -1;
             if (hh >= 0) {
@@ -427,7 +525,7 @@ void build_preview_panel(UIState& st, Scene& scene, CompositionCommandQueue& que
         }
 
         // 左键拖拽移动图层
-        if (hovering && !preset_ui && ImGui::IsMouseDragging(ImGuiMouseButton_Left) && g_drag_layer != 0) {
+        if (hovering && !preset_ui && !pick_blocking && ImGui::IsMouseDragging(ImGuiMouseButton_Left) && g_drag_layer != 0) {
             ImVec2 d = ImGui::GetMouseDragDelta(ImGuiMouseButton_Left);
             ImGui::ResetMouseDragDelta(ImGuiMouseButton_Left);
             auto l = scene.layer(g_drag_layer);
@@ -474,7 +572,7 @@ void build_preview_panel(UIState& st, Scene& scene, CompositionCommandQueue& que
         }
 
         // ---- 2D 8 点缩放手柄拖拽（优先级高于移动；g_drag_layer 保持 0）----
-        if (g_rz.active && hovering && !preset_ui && ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
+        if (g_rz.active && hovering && !preset_ui && !pick_blocking && ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
             auto l = scene.layer(g_rz.layer);
             if (l) {
                 ImVec2 m = ImGui::GetMousePos();
@@ -507,7 +605,7 @@ void build_preview_panel(UIState& st, Scene& scene, CompositionCommandQueue& que
         }
 
         // Esc 取消缩放：还原初始 x/y/w/h（手势已开，不再额外压栈）
-        if (g_rz.active && ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+        if (g_rz.active && !pick_blocking && ImGui::IsKeyPressed(ImGuiKey_Escape)) {
             if (g_rz.changed) {
                 auto l = scene.layer(g_rz.layer);
                 if (l) {
@@ -577,7 +675,7 @@ void build_preview_panel(UIState& st, Scene& scene, CompositionCommandQueue& que
         float fov = scene.camera.fov_deg;
         ImVec2 rd = ImGui::GetMouseDragDelta(ImGuiMouseButton_Right);
         const float wheel = ImGui::GetIO().MouseWheel;
-        const bool manual_camera = hovering && st.camera_selected && !preset_ui &&
+        const bool manual_camera = hovering && st.camera_selected && !preset_ui && !pick_blocking &&
             ((rd.x != 0.0f || rd.y != 0.0f) || wheel != 0.0f);
         if (manual_camera) {
             s_cam_anim.active = false;
@@ -610,7 +708,7 @@ void build_preview_panel(UIState& st, Scene& scene, CompositionCommandQueue& que
         } else if (s_cam_anim.active) {
             s_cam_anim.active = false;
         }
-        if (hovering && st.camera_selected && !preset_ui && (rd.x != 0.0f || rd.y != 0.0f)) {
+        if (hovering && st.camera_selected && !preset_ui && !pick_blocking && (rd.x != 0.0f || rd.y != 0.0f)) {
             ImGui::ResetMouseDragDelta(ImGuiMouseButton_Right);
             XMVECTOR o = XMLoadFloat3(&pos) - XMLoadFloat3(&tgt);
             float dist = XMVectorGetX(XMVector3Length(o));
@@ -620,7 +718,7 @@ void build_preview_panel(UIState& st, Scene& scene, CompositionCommandQueue& que
             XMStoreFloat3(&pos, XMLoadFloat3(&tgt) + no);
             changed = true;
         }
-        if (hovering && st.camera_selected && !preset_ui && wheel != 0.0f) {
+        if (hovering && st.camera_selected && !preset_ui && !pick_blocking && wheel != 0.0f) {
             XMVECTOR o = XMLoadFloat3(&pos) - XMLoadFloat3(&tgt);
             float dist = XMVectorGetX(XMVector3Length(o));
             float nd = dist * (1.0f - wheel * 0.1f);
@@ -635,7 +733,8 @@ void build_preview_panel(UIState& st, Scene& scene, CompositionCommandQueue& que
             c.cam_pos = pos; c.cam_tgt = tgt; c.fov = fov;
             queue.push(c);
         }
-        g_cam_drag = animating || (hovering && st.camera_selected && !preset_ui && ImGui::IsMouseDragging(ImGuiMouseButton_Right));
+        g_cam_drag = animating || (hovering && st.camera_selected && !preset_ui && !pick_blocking &&
+                                   ImGui::IsMouseDragging(ImGuiMouseButton_Right));
 
         // 摄像机操控激活提示（淡色叠加）
         if (st.camera_selected) {

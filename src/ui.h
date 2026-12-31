@@ -113,13 +113,14 @@ struct UIState {
     AudioCaptureKind audio_devices_kind = AudioCaptureKind::DesktopLoopback;
     bool audio_devices_stale = true;
 
-    // 吸管取色状态（全局屏幕取色，供色度键效果用）
-    bool eyedropper_active = false;
-    LayerId eyedropper_layer = 0;
-    uint64_t eyedropper_effect = 0;
-    float eyedropper_orig[3] = {0.0f, 1.0f, 0.0f};
-    float eyedropper_cur[3] = {0.0f, 1.0f, 0.0f};
-    bool eyedropper_skip_click = false;
+    // 5A 色度键吸管：悬停仅预览；左键确认才提交，取色期间由合成器临时旁路目标抠像。
+    bool chroma_pick_active = false;
+    LayerId chroma_pick_layer = 0;
+    uint64_t chroma_pick_effect = 0;
+    SceneId chroma_pick_scene = 0;
+    float chroma_pick_orig[3] = {0.0f, 1.0f, 0.0f};
+    float chroma_pick_cur[3] = {0.0f, 1.0f, 0.0f};
+    bool chroma_pick_skip_click = false;
 };
 
 bool ui_init(HWND hwnd, ID3D11Device* dev, ID3D11DeviceContext* ctx);
@@ -155,6 +156,9 @@ SourceId ui_import_image_file(const std::wstring& path,
                               std::vector<std::shared_ptr<Z2ZSource>>& source_list,
                               SourceRegistry& registry,
                               std::vector<ID3D11ShaderResourceView*>& textures);
+// 设置页视频锁：由 ui_build 每帧同步回放缓冲运行态（设置弹窗签名不含 ReplayBuffer）。
+void ui_settings_set_replay_running(bool running);
+
 bool ui_load_project_file(const std::wstring& path, UIState& st, SceneCollection& collection,
                           SourceRegistry& registry,
                           std::vector<std::shared_ptr<Z2ZSource>>& source_list,
