@@ -1,4 +1,5 @@
 #include "effects/effect_interface.h"
+#include "plugin_manager.h"
 
 namespace z2z {
 
@@ -35,6 +36,7 @@ void register_builtin_effects() {
     registry().push_back(blur_effect_handler());
     registry().push_back(shape_mask_effect_handler());
     registry().push_back(drop_shadow_effect_handler());
+    registry().push_back(plugin_component_effect_handler());
 }
 
 const IEffectHandler* find_effect_handler(EffectType type) {

@@ -1,0 +1,10 @@
+{
+  "id": "com.z2z.hello_tool",
+  "name": "Hello Tool",
+  "version": "1.0.0",
+  "author": "ZToZ",
+  "description": "ZToZ v0.5.0 5.0-A pure C sample plugin: tools menu, top menu, dockable panel, popup and RGBA image.",
+  "entry": "hello_tool.dll",
+  "api_version": 1,
+  "top_menu": true
+}

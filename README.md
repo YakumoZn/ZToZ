@@ -4,95 +4,88 @@
 
 简体中文 | [English](README_en.md)
 
-一个轻量的 Windows 实时 2D/3D 合成、录屏与推流工具。
+一个轻量化的 Windows 实时 2D/3D 合成、录屏与推流工具。
 
-用纯 Win32 + D3D11 + Dear ImGui 编写，主程序本体零外部 DLL 依赖（约 2.1 MB），不内置 Qt、CEF 等重型框架；浏览器源作为独立子进程按需安装。采用 OBS 式工作流，同时支持 After Effects 风格的 **3D 图层、空对象与摄像机父子级**、**可扩展效果栈** 与 **3D 空间音频**。
+你完全可以看作 AE x OBS
+在像 OBS 一样轻量录屏推流的同时，将 After Effects 的 **3D 图层,空对象与摄像机父子级**,Unity 风格的 **可扩展组件/效果栈**,**3D 空间音频** 与 **原生 C ABI 插件生态** 融进同一个实时工作区里。
 
-![ZToZ Preview](https://i.ibb.co/W414Nzrq/cc6c5f0d25717098e853b8067377001f.png)
+![ZToZ Preview](https://i.ibb.co/SXgH5kgT/Z2z-p2.png)
 
 ## 主要功能
 
 - **2D / 3D 自由穿插**  
-  每个图层都可以开关 3D 属性，支持 2D 屏幕层与 3D 透视层前后穿插叠加，每个场景自带独立的 3D 透视摄像机。
+  任意图层随时开关 3D 属性，支持 2D 屏幕层与 3D 透视层按深度穿插叠加，每个场景自带独立 3D 透视摄像机。
 - **AE 式空对象与父子级链接（支持主摄像机）**  
   支持添加空对象（Null）并建立图层与主摄像机的父子关系，绑定/解绑时保持原地不动；主摄像机父级同时联动 3D 渲染视角、视口拾取与 3D 空间音频听众朝向。
-- **多种采集源（WGC、零注入游戏采集、区域采集与摄像头）**  
-  - **窗口采集**：默认采用 Windows 原生 `Windows.Graphics.Capture` GPU 采集（60 / 144fps+、仅客户区裁剪、光标热切换、Win11 隐藏黄色边框、按进程/窗口类/标题自动重连），保留 GDI `PrintWindow` 作为兼容回退。
-  - **游戏采集**：零 DLL 注入，支持全屏自动吸附、指定窗口与快捷键（`F9`~`F12` / `Ctrl+Shift+G`）抓前台三种模式；老式独占全屏自动回退至对应显示器的 DXGI 桌面采集。
-  - **区域采集**：通过 `图层 → + 添加 → 框选区域` 打开新建弹窗并框选虚拟桌面任意区域，支持多显示器坐标换算，底层复用桌面采集与像素裁剪效果。
-  - **摄像头**：基于 Windows Media Foundation（`IMFSourceReader`），按设备 `symbolic_link` 持久化重连，自动去重分辨率/帧率选项，支持水平镜像，新建时默认避开 Z2z 自身虚拟摄像机。
-- **组件式可扩展效果栈（GPU 滤镜）**  
-  类似 Unity 的可搜索「+ 添加效果」工作流，按图层类型自动隔离，支持折叠、开关旁路与排序，底层按独立效果模块解耦（`src/effects/`）。内置**像素级原地裁剪（px）**、**YCbCr 色度键抠像（含绿/蓝/品红预设与跨窗口全局屏幕吸管）**、**平滑模糊（支持锁边不渗黑）**、**形状遮罩（矩形 / 椭圆 / 圆角矩形 / 菱形，支持羽化与反选）**、**投影 / 外发光**，以及统一预乘 Alpha 的图层不透明度。
-- **2D / 3D 空间音频**  
-  基于原生 WASAPI 采集桌面音频与麦克风，带实时 L/R 电平表。开启音频图层的 3D 开关后，主摄像机作为听众，声音根据声源相对摄像机的距离和左右方位实时衰减、平移（挂在 3D 空对象上即可做环绕音效）。
-- **原生录屏、虚拟摄像机与 RTMP 推流**  
-  - **本地录屏**：离屏净画面输出（不含 UI 面板），默认保存至系统「视频」目录。默认使用 Windows 原生 Media Foundation 编码（H.264 硬件编码优先、失败回退软编）与 192 kbps AAC 音频，输出分片 MP4（fMP4），异常退出时通常可保留已录片段；支持独立视频码率（2000–50000 kbps）、暂停/继续与无损 PNG 截屏。`设置 → 输出` 中另保留 FFmpeg 录屏后端（支持 NVENC / AMF / QSV）。
-  - **虚拟摄像机**：自带 x64 / x86 双位宽 DirectShow 驱动（`z2z_vcam64.dll` / `z2z_vcam32.dll`），最高 60 FPS，可直接输出给 OBS、哔哩哔哩直播姬、浏览器、微信、腾讯会议等，停止或退出后自动切回待机画面；首次使用完成一次管理员授权即可全局注册，设置页可随时卸载。
-  - **原生 RTMP 推流**：无需中转 OBS，支持哔哩哔哩、Twitch、YouTube 与自定义 RTMP 地址，支持硬件编码与恒定码率 / 2s 关键帧，可与录屏、虚拟摄像机三路并行；推流码默认掩码显示并仅存于本机 `config.json`（不会写入 `.z2z` 工程）。
-- **全局热键、系统托盘与点击高亮**  
-  - **全局热键**：基于命名空间注册表（`core.*`），支持按名称筛选、应用内与系统级冲突检测、单项恢复默认与清除，键位保存于 `config.json` 并保留未注册 ID 供后续扩展复用。
-  - **系统托盘**：托盘悬停显示当前状态，右键提供显示主窗口、开始/停止录制、开始/停止推流与退出菜单；支持 `explorer.exe` 重启后重建图标，以及可选的关闭时最小化到托盘（默认关闭）。
-  - **鼠标点击高亮**：轮询采集（无全局鼠标钩子），可在设置中开关，左/右/中键点击时在画面对应位置绘制淡出扩散圆环，适配桌面采集与区域采集 2D 图层。
+- **灵活的现代采集源（WGC / 零注入游戏采集 / 区域 / 摄像头）**  
+  - **窗口采集**：默认采用 Windows 原生 `Windows.Graphics.Capture` 纯 GPU 采集（60/144fps+、仅客户区裁剪、光标热切换、Win11 隐藏采集黄框、按进程/窗口类/标题自动重连），保留 GDI `PrintWindow` 兼容回退。
+  - **游戏采集**：零 DLL 注入、无反作弊风险，支持全屏自动吸附、指定窗口与快捷键（`F9`~`F12` / `Ctrl+Shift+G`）抓前台，老式独占全屏自动回退 DXGI 桌面采集兜底。
+  - **区域采集**：通过 `图层 → + 添加 → 区域采集` 框选虚拟桌面任意区域，自动处理多屏坐标映射，复用桌面采集与像素裁剪。
+  - **摄像头**：基于 Windows Media Foundation（`IMFSourceReader`），按设备 `symbolic_link` 持久化，支持分辨率/帧率去重与水平镜像，新建图层默认跳过 Z2z 自家虚拟摄像机。
+- **组件式可扩展效果栈（GPU 滤镜 + 插件组件）**  
+  Unity 风格的可搜索「+ 添加效果」工作流，支持折叠卡片、开关旁路、排序与滑条轻点/双击直接输入数字。内置**像素级原地裁剪（px）**、**YCbCr 色度键抠像**（含绿/蓝/品红预设与跨窗口全局吸管）、**平滑模糊**（支持锁定边缘）、**圆角与描边**、**形状遮罩**（矩形/椭圆/圆角矩形/菱形，支持羽化与反选）、**投影 / 外发光**，以及统一预乘 Alpha 的图层不透明度。
+- **原生 C ABI 插件生态（v0.5.0 新增）**  
+  - **目录隔离与防崩沙箱**：每个插件独立存放于 `plugins/<插件名>/` 目录（含 `manifest.json` 与插件 DLL），私有依赖不污染主程序目录；所有插件回调均经 SEH 异常隔离保护，支持 `--safe-mode` 安全启动及「设置 → 插件」统一启停管理。
+  - **四大扩展形态**：支持 **Unity 式图层挂载组件**（每帧 `on_tick` 运行时变换叠加不污染原值、托管 HLSL 视觉滤镜、音频 DSP）、**OBS 式自定义视频/音频源**、**顶栏与「工具」菜单**，以及 `视图 → 扩展面板` **可停靠工作区**。打开缺少插件的 `.z2z` 工程时自动灰显提示并原样保留原始参数，绝不崩溃或丢配置。
+  - **开箱内置官方插件**：发行包默认附带独立开源的 [**Bilibili直播**](https://github.com/YakumoZn/ZToZ-Bilibili-Live) 插件（扫码登录、DPAPI 加密凭证、修改标题与分区、60024/60043 人脸认证二维码、会话级只写推流目标与停流联动关播）；不需要可在「设置 → 插件」中关闭或直接删除 `plugins/bilibili_live/`。
+- **2D / 3D 空间音频与音频效果**  
+  基于原生 WASAPI 采集桌面音频与麦克风，带实时 L/R 电平表，内置三总线混音、音频闪避（Ducking）及**增益 / 噪声门 / 压缩器**音频效果器。开启音频图层 3D 开关后，主摄像机即为听众，声音随距离与方位实时衰减和平移。
+- **原生录制、回放缓冲、虚拟摄像机与 RTMP 推流**  
+  - **本地录制与即时回放**：离屏净画面输出（不带任何 UI 面板），默认保存至系统「视频」目录。默认走 Windows Media Foundation（H.264 硬件优先 + 192 kbps AAC）写入分段 MP4（fMP4），异常退出前的内容通常仍可播放；内置自定义码率、暂停/继续、即时回放缓冲与无损 PNG 截屏。亦可在「设置 → 输出」切换至 FFmpeg 编码后端（NVENC / AMF / QSV）。
+  - **虚拟摄像机**：手写 x64/x86 DirectShow 滤镜（`z2z_vcam64.dll` / `z2z_vcam32.dll`），支持最高 60 FPS，兼容 OBS、B 站直播姬、浏览器、微信与腾讯会议等；停止或关闭时自动显示待机画面，首次开启一次管理员授权即可注册，随时可在设置中卸载。
+  - **原生 RTMP 推流**：无需 OBS 即可直推 B 站、Twitch、YouTube 或任意自定义 RTMP 服务器，支持硬编、CBR / 2 秒 GOP，并与录制和虚拟摄像机并发运行。推流码默认掩码隐藏且仅保存在本地 `config.json` 中（绝不写入 `.z2z` 工程文件）。
+- **全局热键、系统托盘、点击高亮与在线自动更新**  
+  - **全局热键与托盘**：支持热键搜索过滤、软件内/系统冲突检测与单项重置；托盘提供动态状态与快捷启停菜单，支持可选的关闭缩到托盘。
+  - **鼠标点击高亮**：轮询实现（无全局鼠标钩子），在设置中按需开启，为 2D 桌面与区域采集图层绘制左右中键点击扩散光环。
+  - **一键自动更新**：支持应用内检测更新、一键自动下载安装（含 GitHub API 403 重定向兜底、可选加速镜像前缀、SHA256 校验与失败自动回滚，自动保留配置、工程与插件登录态），也支持手动打开 Release 页面下载。
 - **OBS 风格工作流**  
-  - 图层源：桌面采集（DXGI Desktop Duplication）、WGC 窗口采集、游戏采集、区域采集、摄像头、本地图片、纯色图层、文本、媒体/视频源、场景嵌套合成，以及可选的**浏览器源**（独立 CEF 158 离屏渲染，支持透明底、自定义 CSS 与音频捕获）。
-  - 编辑：多场景切换、自由停靠（Docking）多面板工作区、圆角卡片式设置界面、所见即所得的视口点选与拖拽、右键轨道旋转摄像机、完整操作历史撤销/重做、中 / 英 / 日三语即时切换与内置更新检测。
-  - 工程：配置与工程均为纯文本 JSON（`config.json` / `.z2z`），绿色便携，向下兼容旧版工程，退出自动保存当前工作区。
+  - 完整图层源：桌面采集、WGC 窗口采集、游戏采集、区域采集、摄像头、本地图片、纯色图层、文本、媒体/视频源、嵌套场景合成、插件自定义源，以及可选的**浏览器源**（独立 CEF 158 离屏渲染，支持透明底、自定义 CSS 与音频捕获）。
+  - 完整编辑体验：多场景切换、自由停靠（Docking）多面板工作区、所见即所得的视口点选/吸附缩放、右键轨道旋转摄像机、完整撤销/重做历史、中/英/日三语即时切换，全部配置与工程均为绿色便携的纯文本 JSON（`config.json` / `.z2z`）。
 
 ## 快速上手
 
 1. 运行环境要求 **Windows 10 (1903+) / Windows 11 x64**（隐藏 WGC 黄色采集边框需 Windows 11）。
-2. 前往 [Releases](https://github.com/YakumoZn/ZToZ/releases) 下载最新版本压缩包并解压（确保可执行文件与 `z2z_vcam64.dll`、`z2z_vcam32.dll`、`lang/`、`assets/` 在同一目录下）。
-3. 双击 `z2z_render.exe` 运行，本地录屏与截屏可直接开用；首次启动会自动载入内置默认展示场景。
-4. 如需使用 **RTMP 推流**（或在设置中切回 FFmpeg 录屏后端），请在 `设置 → 输出` 中配置或下载 `ffmpeg.exe`（也可加入系统 `PATH` 或放在 `C:\ffmpeg\bin\`）。
-5. 如需使用**虚拟摄像机**，点击控制面板「启动虚拟摄像机」，首次按提示完成一次管理员授权即可；卸载入口位于 `设置 → 虚拟摄像机`。
-6. 如需使用**浏览器源**，在软件内添加浏览器图层后点击「下载并安装浏览器模块」即可（免重启生效）；也可手动从 [browser-cef158](https://github.com/YakumoZn/ZToZ/releases/tag/browser-cef158) 下载解压至 `%LOCALAPPDATA%\z2z\browser\`。
+2. 前往 [Releases](https://github.com/YakumoZn/ZToZ/releases) 下载最新版本压缩包（如 `ZToZ-v0.5.0-win64.zip`）并完整解压（保持 `z2z_render.exe` 与 `lang/`、`plugins/`、`z2z_vcam64.dll`、`z2z_vcam32.dll`、`assets/` 位于同一目录）。
+3. 双击 `z2z_render.exe` 即可运行：本地录制、即时回放与截屏开箱即用，首次启动会自动载入内置默认场景。
+4. 如需使用 **RTMP 推流**（或切换至 FFmpeg 录制后端），在「设置 → 输出」中指定或下载 `ffmpeg.exe`（或将其加入系统 `PATH` / `C:\ffmpeg\bin\`）。
+5. 如需使用 **虚拟摄像机**，在控制面板点击「启动虚拟摄像机」并同意一次管理员授权；随时可在「设置 → 虚拟摄像机」卸载。
+6. 如需使用 **浏览器源**，在软件内添加浏览器图层后点击「下载并安装浏览器模块」（免重启生效）；也可手动从 [browser-cef158](https://github.com/YakumoZn/ZToZ/releases/tag/browser-cef158) 下载解压至 `%LOCALAPPDATA%\z2z\browser\`。
+7. 如需使用 **B 站一键开播**，直接点击顶部菜单栏 `Bilibili直播` 扫码登录即可（若不需要，可在「设置 → 插件」禁用或删除 `plugins/bilibili_live/`）。后续有新版本时可在「设置 → 常规」选择一键自动更新或手动下载。
 
 ### 常用操作
 
 | 操作 | 说明 |
 | :--- | :--- |
-| 预览区左键点击 / 拖动 | 选中并移动图层、空对象或 3D 音频标记 |
+| 预览区左键点击 / 拖动 | 选中并移动/缩放图层、空对象或 3D 音频标记 |
 | 预览区右键拖动 / 滚轮 | 旋转 / 缩放当前场景的 3D 摄像机 |
+| 滑条左键轻点 / 双击 | 直接在原位输入精确数字（回车生效，Esc 取消） |
 | `Ctrl + Z` / `Ctrl + Y` | 撤销 / 重做 |
 | `Ctrl + D` | 复制当前选中图层 |
 | `Ctrl + S` | 保存 `.z2z` 工程 |
 | `Delete` | 删除当前选中图层 |
-| `Ctrl + Alt + R` | 默认全局热键：开始 / 停止录制（可在设置中修改或清空） |
+| `Ctrl + Alt + R` | 默认全局热键：开始 / 停止录制（可在设置中修改或清除） |
 | `Ctrl + Alt + P` | 默认全局热键：暂停 / 继续录制 |
 | `Ctrl + Alt + S` | 默认全局热键：截屏 |
 | `Ctrl + Alt + L` | 默认全局热键：开始 / 停止推流 |
 
+## 插件开发
+
+ZToZ 提供零外部依赖的纯 C ABI 插件 SDK（单一头文件 `src/plugin_api.h`），可用 C、C++、Rust 等任意支持 C ABI 的语言编写插件。
+
+- **快速上手与样板**：见 [`plugin_sdk/README.md`](plugin_sdk/README.md)
+- **完整 C ABI v1 接口参考文档**：见 [`docs/PLUGIN_API.md`](docs/PLUGIN_API.md)
+- **Bilibili-Live**：[`YakumoZn/ZToZ-Bilibili-Live`](https://github.com/YakumoZn/ZToZ-Bilibili-Live)
+
 ## 从源码构建
 
-需要 Windows 10/11、**Windows 11 SDK (`10.0.22000.0` 及以上，推荐 `10.0.22621.0`)** 与 MSVC（Visual Studio 2022 开发者命令行）。
+需要 Windows 10/11、**Windows 11 SDK（`10.0.22000.0` 及以上，推荐 `10.0.22621.0`）** 与 MSVC（Visual Studio 2022 开发者命令行）。
 
-直接运行仓库根目录下的 `build_main.bat` 构建主程序，或使用下面命令手动编译：
+在仓库根目录直接运行构建脚本即可：
 
 ```bat
-rc /nologo /fo src\z2z.res src\z2z.rc
-cl /nologo /utf-8 /D_CRT_SECURE_NO_WARNINGS /EHsc /O2 /MT /std:c++20 ^
-   /I src /I third_party /I third_party\imgui /Fe:z2z_render.exe ^
-   src\main.cpp src\compositor.cpp src\effect.cpp src\texture.cpp ^
-   src\capture.cpp src\command.cpp src\ui.cpp src\ui_preview.cpp ^
-   src\ui_layers.cpp src\ui_properties.cpp src\ui_mixer.cpp src\ui_settings.cpp ^
-   src\effects\effect_registry.cpp src\effects\effect_crop.cpp ^
-   src\effects\effect_chroma_key.cpp src\effects\effect_blur.cpp ^
-   src\effects\effect_shape_mask.cpp src\effects\effect_drop_shadow.cpp ^
-   src\image.cpp src\project.cpp src\output.cpp src\mf_recorder.cpp ^
-   src\vcam_output.cpp src\streamer.cpp ^
-   src\wgc_capture.cpp src\window_capture.cpp src\game_capture.cpp ^
-   src\camera_source.cpp src\region_selector.cpp src\mouse_highlight.cpp ^
-   src\hotkey_manager.cpp src\tray_icon.cpp ^
-   src\settings.cpp src\i18n.cpp src\audio.cpp src\updater.cpp ^
-   src\text_source.cpp src\media_source.cpp ^
-   src\browser_source.cpp src\browser_installer.cpp src\z2z.res ^
-   third_party\imgui\imgui.cpp third_party\imgui\imgui_draw.cpp ^
-   third_party\imgui\imgui_tables.cpp third_party\imgui\imgui_widgets.cpp ^
-   third_party\imgui\imgui_impl_win32.cpp third_party\imgui\imgui_impl_dx11.cpp ^
-   /link d3d11.lib dxgi.lib d3dcompiler.lib dxguid.lib user32.lib ^
-   windowscodecs.lib ole32.lib comdlg32.lib shell32.lib gdi32.lib ^
-   winhttp.lib gdiplus.lib mf.lib mfplat.lib mfreadwrite.lib mfuuid.lib ^
-   winmm.lib runtimeobject.lib dwmapi.lib mmdevapi.lib
-```
+:: 编译主程序 z2z_render.exe（/MT 静态链接，零外部 DLL 依赖）
+build_main.bat
 
-如需重新编译双位宽虚拟摄像机驱动，分别运行 `vcam\build_vcam64.bat` 与 `vcam\build_vcam32.bat`，并将生成的 `z2z_vcam64.dll`、`z2z_vcam32.dll` 放到 `z2z_render.exe` 同级目录。
+:: 运行完整性与多语言一致性检查
+build_all.bat --check
+```

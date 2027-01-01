@@ -7,9 +7,15 @@
 #include "game_capture.h"
 #include "capture.h"
 #include "camera_source.h"
+#include "plugin_manager.h"
 #include <cctype>
+#include <cmath>
 
 namespace z2z {
+
+// ui_layers.cpp 每帧写入，供插件源属性编辑创建/替换 SourceRegistry 条目。
+extern SourceRegistry* g_ui_source_registry;
+extern std::vector<std::shared_ptr<Z2ZSource>>* g_ui_source_list;
 
 // 属性两栏辅助：左列标签 + 右列控件（填满），解决标签被裁切问题
 void prop_cell(const char* label) {
@@ -576,6 +582,200 @@ static const char* incompatible_reason(const IEffectHandler* h, const Layer* l) 
     return "effect.reason_visual";
 }
 
+static float plugin_param_float(const nlohmann::json& params, const ComponentProp& p) {
+    float v = p.default_float;
+    if (params.is_object()) {
+        auto it = params.find(p.id);
+        if (it != params.end() && it->is_number()) v = it->get<float>();
+    }
+    if (!std::isfinite(v)) v = p.default_float;
+    if (v < p.min_value) v = p.min_value;
+    if (v > p.max_value) v = p.max_value;
+    return v;
+}
+
+static int32_t plugin_param_int(const nlohmann::json& params, const ComponentProp& p) {
+    int32_t v = p.default_int;
+    if (params.is_object()) {
+        auto it = params.find(p.id);
+        if (it != params.end() &&
+            (it->is_number_integer() || it->is_number_unsigned()))
+            v = it->get<int32_t>();
+    }
+    if (p.type == Z2Z_PROP_BOOL) return v ? 1 : 0;
+    if (p.type == Z2Z_PROP_ENUM) {
+        if (v < 0) v = 0;
+        if (v >= (int32_t)p.enum_items.size() && !p.enum_items.empty())
+            v = (int32_t)p.enum_items.size() - 1;
+        return v;
+    }
+    if (v < p.min_int) v = p.min_int;
+    if (v > p.max_int) v = p.max_int;
+    return v;
+}
+
+static bool plugin_param_bool(const nlohmann::json& params, const ComponentProp& p) {
+    return plugin_param_int(params, p) != 0;
+}
+
+static void plugin_param_color(const nlohmann::json& params, const ComponentProp& p, float out[4]) {
+    for (int i = 0; i < 4; ++i) out[i] = p.default_color[i];
+    if (params.is_object()) {
+        auto it = params.find(p.id);
+        if (it != params.end() && it->is_array() && it->size() >= 4) {
+            for (int i = 0; i < 4; ++i) {
+                const nlohmann::json& v = (*it)[(size_t)i];
+                if (v.is_number() && std::isfinite(v.get<float>())) out[i] = v.get<float>();
+            }
+        }
+    }
+}
+
+static std::string plugin_param_string(const nlohmann::json& params, const ComponentProp& p) {
+    if (params.is_object()) {
+        auto it = params.find(p.id);
+        if (it != params.end() && it->is_string()) return it->get<std::string>();
+    }
+    return p.default_string;
+}
+
+static bool component_supports_layer(const ComponentRecord& c, const Layer& layer) {
+    if (c.category & Z2Z_COMPONENT_CATEGORY_BEHAVIOR) return true;
+    if ((c.category & Z2Z_COMPONENT_CATEGORY_VISUAL) && layer.has_visual()) return true;
+    if ((c.category & Z2Z_COMPONENT_CATEGORY_AUDIO) && layer.has_audio()) return true;
+    return false;
+}
+
+// 按 Z2zPropDesc 生成单滑条控件；滑条自身复用 0.4.5 的点击/双击原位输入。
+static bool draw_prop_controls(const std::vector<ComponentProp>& props,
+                               const nlohmann::json& params, nlohmann::json& updated) {
+    if (!ImGui::BeginTable("##plugin_props_tbl", 2, ImGuiTableFlags_SizingStretchProp))
+        return false;
+    bool changed = false;
+    for (const ComponentProp& p : props) {
+        const char* label = p.label.empty() ? p.id.c_str() : p.label.c_str();
+        ImGui::PushID(p.id.c_str());
+        switch (p.type) {
+        case Z2Z_PROP_FLOAT: {
+            float v = plugin_param_float(params, p);
+            if (ImGui::SliderFloat(label, &v, p.min_value, p.max_value,
+                                   p.fmt.empty() ? "%.3f" : p.fmt.c_str())) {
+                updated[p.id] = v;
+                changed = true;
+            }
+            break;
+        }
+        case Z2Z_PROP_INT: {
+            int v = plugin_param_int(params, p);
+            if (ImGui::SliderInt(label, &v, p.min_int, p.max_int)) {
+                updated[p.id] = v;
+                changed = true;
+            }
+            break;
+        }
+        case Z2Z_PROP_BOOL: {
+            prop_cell(label);
+            bool v = plugin_param_bool(params, p);
+            if (ImGui::Checkbox("##pbool", &v)) {
+                updated[p.id] = v ? 1 : 0;
+                changed = true;
+            }
+            break;
+        }
+        case Z2Z_PROP_COLOR4: {
+            prop_cell(label);
+            float c[4];
+            plugin_param_color(params, p, c);
+            if (ImGui::ColorEdit4("##pcolor", c)) {
+                updated[p.id] = {c[0], c[1], c[2], c[3]};
+                changed = true;
+            }
+            break;
+        }
+        case Z2Z_PROP_STRING: {
+            prop_cell(label);
+            char buf[1024] = {};
+            const std::string cur = plugin_param_string(params, p);
+            std::snprintf(buf, sizeof(buf), "%s", cur.c_str());
+            if (ImGui::InputText("##pstr", buf, sizeof(buf))) {
+                updated[p.id] = std::string(buf);
+                changed = true;
+            }
+            break;
+        }
+        case Z2Z_PROP_ENUM: {
+            prop_cell(label);
+            int v = plugin_param_int(params, p);
+            std::vector<const char*> items;
+            items.reserve(p.enum_items.size());
+            for (const auto& s : p.enum_items) items.push_back(s.c_str());
+            if (!items.empty() && ImGui::Combo("##penum", &v, items.data(), (int)items.size())) {
+                updated[p.id] = v;
+                changed = true;
+            }
+            break;
+        }
+        default:
+            break;
+        }
+        ImGui::PopID();
+    }
+    ImGui::EndTable();
+    return changed;
+}
+
+// 插件组件属性：编辑统一走 UpdateLayerEffect（天然进入撤销/重做）。
+static void draw_plugin_component_props(EffectUiContext& ctx, const ComponentRecord& comp,
+                                        const LayerEffect& fx) {
+    nlohmann::json updated = fx.plugin_params;
+    if (draw_prop_controls(comp.props, fx.plugin_params, updated)) {
+        LayerEffect nf = fx;
+        nf.plugin_params = std::move(updated);
+        ctx.commit(nf);
+    }
+}
+
+// 插件源属性：以新参数创建轻量 PluginSource 句柄，再用现有 SetSource 命令替换（撤销链）。
+static void draw_plugin_source_props(Layer* l, const SourceRecord& rec, const PluginSource& src,
+                                     SceneCollection& collection, CompositionCommandQueue& queue) {
+    if (!g_ui_source_registry || !g_ui_source_list) return;
+    nlohmann::json updated = src.params();
+    ImGui::PushID("plugin_source_props");
+    const bool changed = draw_prop_controls(rec.props, src.params(), updated);
+    ImGui::PopID();
+    if (!changed) return;
+    auto ns = plugin_manager_instance().create_plugin_source(
+        src.plugin_id(), src.source_id(), updated, g_dev);
+    if (!ns) return;
+    const SourceId nid = g_ui_source_registry->add(ns);
+    g_ui_source_list->push_back(ns);
+    CompositionCommand c;
+    c.type = CompositionCommand::Type::SetSource;
+    c.layer = l->id;
+    c.source = nid;
+    queue.push(c);
+
+    bool used_elsewhere = false;
+    for (auto& sc : collection.scenes) {
+        for (auto& lay : sc.layers()) {
+            if (lay.get() != l && lay->source.get() == &src) {
+                used_elsewhere = true;
+                break;
+            }
+        }
+        if (used_elsewhere) break;
+    }
+    if (!used_elsewhere && src.id != 0) {
+        g_ui_source_registry->remove(src.id);
+        for (auto it = g_ui_source_list->begin(); it != g_ui_source_list->end(); ++it) {
+            if (it->get() == &src) {
+                g_ui_source_list->erase(it);
+                break;
+            }
+        }
+    }
+}
+
 static void build_effect_stack(UIState& st, Layer* l, CompositionCommandQueue& queue, SceneId scene_id) {
     EffectUiContext ctx;
     ctx.prop_cell = [](const char* label) { prop_cell(label); };
@@ -604,9 +804,23 @@ static void build_effect_stack(UIState& st, Layer* l, CompositionCommandQueue& q
 
     for (size_t i = 0; i < l->effects.size(); ++i) {
         LayerEffect& fx = l->effects[i];
+        // 把 AddLayerEffect 临时令牌归一化为 PluginComponent；缺插件时保留原始 params。
+        plugin_manager_instance().normalize_effect(fx);
         const IEffectHandler* h = find_effect_handler(fx.type);
         if (!h) continue;
-        const char* name = tr(h->descriptor().name_key);
+        const bool plugin_component = (fx.type == EffectType::PluginComponent);
+        const ComponentRecord* comp = plugin_component
+            ? plugin_manager_instance().find_component(fx.plugin_id, fx.component_id) : nullptr;
+        const bool comp_missing = plugin_component &&
+            (fx.plugin_missing || !comp ||
+             !plugin_manager_instance().plugin_loaded(comp->plugin_index));
+        if (plugin_component) fx.plugin_missing = comp_missing;
+        std::string title;
+        if (plugin_component) {
+            title = (comp_missing || !comp) ? tr("effect.plugin_component") : comp->display_name;
+        } else {
+            title = tr(h->descriptor().name_key);
+        }
         ImGui::PushID((int)(uint32_t)fx.instance_id);
 
         // 50% 半透明融合：复选框底色 / 勾选标记 / 按钮底色（禁用态更淡）
@@ -628,7 +842,7 @@ static void build_effect_stack(UIState& st, Layer* l, CompositionCommandQueue& q
         const float row_w = avail_w > 1.0f ? avail_w : 1.0f;
         const float pad_x = 6.0f, pad_y = 4.0f, gap = 4.0f;
         const float btn_sz = ImGui::GetFrameHeight();
-        const float left_w = btn_sz + gap + btn_sz;             // [折叠] + [复选框]
+        const float left_w = comp_missing ? 0.0f : (btn_sz + gap + btn_sz); // [折叠] + [复选框]
         const float right_w = btn_sz * 3.0f + gap * 2.0f;      // [↑][↓][×]
         const bool wrap_two_rows = (row_w < pad_x * 2.0f + left_w + gap + right_w + 8.0f);
         const float bar_h = wrap_two_rows ? (btn_sz * 2.0f + gap + pad_y * 2.0f) : (btn_sz + pad_y * 2.0f);
@@ -638,9 +852,11 @@ static void build_effect_stack(UIState& st, Layer* l, CompositionCommandQueue& q
         auto fit = s_fx_open.find(fx.instance_id);
         if (fit == s_fx_open.end()) { s_fx_open[fx.instance_id] = true; fit = s_fx_open.find(fx.instance_id); }
         bool open = fit->second;
+        if (comp_missing) open = false;
 
-        // 橙色条：真 BeginChild 容器（硬裁剪，绝不飞出）
-        if (fx.enabled) ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.58f, 0.30f, 0.08f, 0.90f));
+        // 橙色条 / 缺失组件的灰色条：真 BeginChild 容器（硬裁剪，绝不飞出）
+        if (comp_missing) ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.22f, 0.22f, 0.24f, 0.90f));
+        else if (fx.enabled) ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.58f, 0.30f, 0.08f, 0.90f));
         else ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.34f, 0.24f, 0.18f, 0.80f));
         ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 4.0f);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(pad_x, pad_y));
@@ -655,18 +871,21 @@ static void build_effect_stack(UIState& st, Layer* l, CompositionCommandQueue& q
         const float x_fold = pad_x;
         const float x_check = x_fold + btn_sz + gap;
         const float x_title = x_check + btn_sz + gap;
-        ImGui::SetCursorPos(ImVec2(x_fold, pad_y));
-        if (ImGui::Button(open ? "v" : ">", ImVec2(btn_sz, btn_sz))) open = !open;
-        ImGui::SetCursorPos(ImVec2(x_check, pad_y));
-        bool enabled = fx.enabled;
-        if (ImGui::Checkbox("##en", &enabled)) {
-            CompositionCommand c; c.type = CompositionCommand::Type::SetLayerEffectEnabled;
-            c.layer = l->id; c.effect_instance = fx.instance_id; c.effect_enabled = enabled; queue.push(c);
+        const float x_title_start = comp_missing ? pad_x : x_title;
+        if (!comp_missing) {
+            ImGui::SetCursorPos(ImVec2(x_fold, pad_y));
+            if (ImGui::Button(open ? "v" : ">", ImVec2(btn_sz, btn_sz))) open = !open;
+            ImGui::SetCursorPos(ImVec2(x_check, pad_y));
+            bool enabled = fx.enabled;
+            if (ImGui::Checkbox("##en", &enabled)) {
+                CompositionCommand c; c.type = CompositionCommand::Type::SetLayerEffectEnabled;
+                c.layer = l->id; c.effect_instance = fx.instance_id; c.effect_enabled = enabled; queue.push(c);
+            }
         }
 
         auto draw_title = [&](float x0, float max_w) {
             if (max_w <= 12.0f) return;
-            std::string t = name;
+            std::string t = title;
             if (ImGui::CalcTextSize(t.c_str()).x > max_w) {
                 std::string trunc; float acc = 0.0f;
                 const float dot_w = ImGui::CalcTextSize("...").x;
@@ -684,10 +903,11 @@ static void build_effect_stack(UIState& st, Layer* l, CompositionCommandQueue& q
                 t = trunc + "...";
             }
             ImGui::SetCursorPos(ImVec2(x0, pad_y));
-            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
+            if (comp_missing) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.65f, 0.65f, 0.68f, 1.0f));
+            else ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
             ImGui::TextUnformatted(t.c_str());
             ImGui::PopStyleColor();
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", name);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", title.c_str());
         };
 
         if (!wrap_two_rows) {
@@ -695,7 +915,7 @@ static void build_effect_stack(UIState& st, Layer* l, CompositionCommandQueue& q
             const float x_del = inner_max_x - btn_sz;
             const float x_dn = x_del - gap - btn_sz;
             const float x_up = x_dn - gap - btn_sz;
-            draw_title(x_title, x_up - 6.0f - x_title);
+            draw_title(x_title_start, x_up - 6.0f - x_title_start);
             auto btn = [&](float x, const char* label, bool disabled) {
                 ImGui::SetCursorPos(ImVec2(x, pad_y));
                 if (disabled) ImGui::BeginDisabled();
@@ -708,7 +928,7 @@ static void build_effect_stack(UIState& st, Layer* l, CompositionCommandQueue& q
             if (btn(x_up, tr("effect.up"), (i == 0))) { CompositionCommand c; c.type = CompositionCommand::Type::MoveLayerEffect; c.layer = l->id; c.effect_instance = fx.instance_id; c.effect_dir = -1; queue.push(c); }
         } else {
             // 双行：第 1 行折叠+复选框+标题；第 2 行 ↑ ↓ ×（靠 BeginChild 边界硬裁）
-            draw_title(x_title, inner_max_x - x_title);
+            draw_title(x_title_start, inner_max_x - x_title_start);
             const float y2 = pad_y + btn_sz + gap;
             const float rb = inner_max_x - right_w;
             const float bx = rb > pad_x ? rb : pad_x;
@@ -732,8 +952,18 @@ static void build_effect_stack(UIState& st, Layer* l, CompositionCommandQueue& q
 
         s_fx_open[fx.instance_id] = open;
 
+        if (comp_missing) {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.65f, 0.65f, 0.68f, 1.0f));
+            ImGui::TextWrapped(tr("effect.plugin_component_missing"), fx.plugin_id.c_str(),
+                               fx.component_id.c_str());
+            ImGui::PopStyleColor();
+            ImGui::PopID();
+            continue;
+        }
+
         if (open) {
-            h->draw_ui(ctx, *l, fx);
+            if (plugin_component) draw_plugin_component_props(ctx, *comp, fx);
+            else h->draw_ui(ctx, *l, fx);
             if (ImGui::Button(tr("effect.reset"))) {
                 LayerEffect rf = fx; h->reset_params(rf); ctx.commit(rf);
             }
@@ -748,6 +978,7 @@ static void build_effect_stack(UIState& st, Layer* l, CompositionCommandQueue& q
         ImGui::InputText("##search", s_effect_search, sizeof(s_effect_search));
         for (const IEffectHandler* h : all_effect_handlers()) {
             const EffectDescriptor& d = h->descriptor();
+            if (d.type == EffectType::PluginComponent) continue;   // 插件组件在下方按注册表动态列出
             if (!search_match(d.search_keywords, s_effect_search)) continue;
             bool searching = (s_effect_search[0] != 0);
             if (!h->supports_layer(*l)) {
@@ -770,6 +1001,41 @@ static void build_effect_stack(UIState& st, Layer* l, CompositionCommandQueue& q
                 c.layer = l->id; c.effect_type = (int)d.type; c.effect_enabled = true;
                 queue.push(c);
                 ImGui::CloseCurrentPopup();
+            }
+        }
+
+        // 已注册的插件组件：按加载顺序列出，挂载命令使用临时组件令牌，
+        // 下一帧由插件管理器归一化为 PluginComponent 并填充 plugin_id/component_id。
+        bool plugin_section_started = false;
+        for (const ComponentRecord& c : plugin_manager_instance().components()) {
+            if (!plugin_manager_instance().plugin_loaded(c.plugin_index)) continue;
+            const PluginManager::PluginRecord& pr = plugin_manager_instance().plugin(c.plugin_index);
+            std::string searchable = c.display_name + " " + c.component_id + " " + c.plugin_id + " " + pr.name;
+            if (!search_match(searchable.c_str(), s_effect_search)) continue;
+            if (!component_supports_layer(c, *l)) continue;
+            if (!plugin_section_started) {
+                ImGui::Separator();
+                ImGui::TextDisabled("%s", tr("effect.plugin_components"));
+                plugin_section_started = true;
+            }
+            std::string label = c.display_name;
+            label += "  [";
+            label += pr.name;
+            label += "]";
+            label += "##plugin_component_add_";
+            label += c.plugin_id;
+            label += "_";
+            label += c.component_id;
+            if (ImGui::MenuItem(label.c_str())) {
+                CompositionCommand cmd; cmd.type = CompositionCommand::Type::AddLayerEffect;
+                cmd.layer = l->id;
+                cmd.effect_type = c.add_effect_type;
+                cmd.effect_enabled = true;
+                queue.push(cmd);
+                ImGui::CloseCurrentPopup();
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("%s / %s", c.plugin_id.c_str(), c.component_id.c_str());
             }
         }
         ImGui::EndPopup();
@@ -863,7 +1129,58 @@ void build_properties_panel(UIState& st, Scene& scene, SceneCollection& collecti
 
     // ---- 源设置 ----
     if (ImGui::CollapsingHeader(tr("prop.group_source"), ImGuiTreeNodeFlags_DefaultOpen)) {
-        if (l->is_null) {
+        const PluginSource* ps = l->source ? dynamic_cast<PluginSource*>(l->source.get()) : nullptr;
+        if (l->is_plugin_source || ps) {
+            const SourceRecord* rec = ps ? plugin_manager_instance().find_source(ps->plugin_id(),
+                                                                                  ps->source_id())
+                                         : nullptr;
+            const bool available = ps && rec && plugin_manager_instance().source_available(
+                ps->plugin_id(), ps->source_id());
+            if (!available) {
+                const char* pid = ps ? ps->plugin_id().c_str() : l->plugin_source_plugin_id.c_str();
+                const char* sid = ps ? ps->source_id().c_str() : l->plugin_source_id.c_str();
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.65f, 0.65f, 0.68f, 1.0f));
+                ImGui::TextWrapped(tr("source.plugin_source_missing"), pid, sid);
+                ImGui::PopStyleColor();
+            } else {
+                ImGui::TextDisabled("%s", rec->display_name.c_str());
+                draw_plugin_source_props(l.get(), *rec, *ps, collection, queue);
+                if (ps->source_has_audio()) {
+                    float vol = l->audio_volume * 100.0f;
+                    if (ImGui::SliderFloat(tr("audio.volume"), &vol, 0.0f, 200.0f, "%.0f%%")) {
+                        CompositionCommand c; c.type = CompositionCommand::Type::SetAudio; c.layer = l->id;
+                        c.audio_kind = l->audio_kind; c.audio_device_id = l->audio_device_id;
+                        c.audio_volume = vol / 100.0f; c.audio_muted = l->audio_muted;
+                        c.audio_ref_dist = l->audio_ref_dist; c.audio_max_dist = l->audio_max_dist;
+                        queue.push(c);
+                    }
+                    bool muted = l->audio_muted;
+                    if (ImGui::Checkbox(tr("audio.muted"), &muted)) {
+                        CompositionCommand c; c.type = CompositionCommand::Type::SetAudio; c.layer = l->id;
+                        c.audio_kind = l->audio_kind; c.audio_device_id = l->audio_device_id;
+                        c.audio_volume = l->audio_volume; c.audio_muted = muted;
+                        c.audio_ref_dist = l->audio_ref_dist; c.audio_max_dist = l->audio_max_dist;
+                        queue.push(c);
+                    }
+                    if (l->is_3d) {
+                        float refd = l->audio_ref_dist, maxd = l->audio_max_dist;
+                        bool c1 = ImGui::DragFloat(tr("audio.ref_dist"), &refd, 0.1f, 0.1f, 100.0f);
+                        bool c2 = ImGui::DragFloat(tr("audio.max_dist"), &maxd, 0.1f, refd + 0.1f, 200.0f);
+                        if (c1 || c2) {
+                            CompositionCommand c; c.type = CompositionCommand::Type::SetAudio; c.layer = l->id;
+                            c.audio_kind = l->audio_kind; c.audio_device_id = l->audio_device_id;
+                            c.audio_volume = l->audio_volume; c.audio_muted = l->audio_muted;
+                            c.audio_ref_dist = refd; c.audio_max_dist = maxd;
+                            queue.push(c);
+                        }
+                        float lg = 0.0f, rg = 0.0f;
+                        AudioMixer::spatial_gain(l.get(), &scene,
+                            reference_z0((float)canvas_w, (float)canvas_h), &lg, &rg);
+                        ImGui::Text(tr("audio.gain"), lg, rg);
+                    }
+                }
+            }
+        } else if (l->is_null) {
             ImGui::TextDisabled("%s", tr("prop.null"));
         } else if (l->is_audio) {
             build_audio_panel(st, l.get(), scene, queue, mixer, canvas_w, canvas_h);

@@ -4,10 +4,24 @@
 #include "window_capture.h"
 #include "camera_source.h"
 #include "image.h"
+#include "plugin_manager.h"
 #include <commdlg.h>
 #include <unordered_set>
 
 namespace z2z {
+
+// 供 ui_properties.cpp 的插件源属性编辑创建/替换源使用（ui_build 先建图层面板）。
+SourceRegistry* g_ui_source_registry = nullptr;
+std::vector<std::shared_ptr<Z2ZSource>>* g_ui_source_list = nullptr;
+
+struct PendingPluginSourceAdd {
+    SourceId id = 0;
+    float w = 640.0f;
+    float h = 360.0f;
+    bool audio_only = false;
+    bool plugin_source = true;
+};
+static PendingPluginSourceAdd g_pending_plugin_source;
 
 const char* layer_type_tag(const Layer* l) {
     if (l->is_null) return "[Null]";
@@ -20,6 +34,7 @@ const char* layer_type_tag(const Layer* l) {
     if (l->is_window) return "[Win]";
     if (l->is_game) return "[Game]";
     if (l->is_camera) return "[Cam]";
+    if (l->is_plugin_source || (l->source && l->source->source_is_plugin())) return "[Plug]";
     return "[Img]";
 }
 
@@ -272,7 +287,29 @@ void build_layers_panel(UIState& st, Scene& scene, SceneCollection& collection,
                         SourceRegistry& registry,
                         std::vector<ID3D11ShaderResourceView*>& textures) {
     ImGui::Begin(win_title("panel.layers", "PanelLayers").c_str(), &st.show_layers);
+    g_ui_source_registry = &registry;
+    g_ui_source_list = &sources;
     ui_process_chroma_eyedropper(st, scene, queue, ImGui::GetCurrentContext()->HoveredWindow == nullptr);
+
+    // AddLayer 命令按通用 300px 布局建层；插件源在下一帧按 descriptor 默认尺寸与居中修正一次。
+    if (g_pending_plugin_source.id != 0) {
+        for (auto& l : scene.layers()) {
+            if (!l->source || l->source->id != g_pending_plugin_source.id) continue;
+            l->w = g_pending_plugin_source.w > 1.0f ? g_pending_plugin_source.w : 640.0f;
+            l->h = g_pending_plugin_source.h > 1.0f ? g_pending_plugin_source.h : 360.0f;
+            l->x = ((float)scene.width - l->w) * 0.5f;
+            l->y = ((float)scene.height - l->h) * 0.5f;
+            l->is_plugin_source = g_pending_plugin_source.plugin_source;
+            if (g_pending_plugin_source.audio_only) l->is_audio = true;
+            if (auto* ps = dynamic_cast<PluginSource*>(l->source.get())) {
+                l->plugin_source_plugin_id = ps->plugin_id();
+                l->plugin_source_id = ps->source_id();
+                l->plugin_source_params = ps->params();
+            }
+            g_pending_plugin_source.id = 0;
+            break;
+        }
+    }
 
     const auto& layers = scene.layers();
     if (ImGui::BeginTable("##layers", 6,
@@ -412,6 +449,50 @@ void build_layers_panel(UIState& st, Scene& scene, SceneCollection& collection,
             }
             if (!any) ImGui::TextDisabled("%s", tr("add.comp_none"));
             ImGui::EndMenu();
+        }
+        {
+            bool section = false;
+            PluginManager& pm = plugin_manager_instance();
+            for (const SourceRecord& src : pm.sources()) {
+                if (!pm.plugin_loaded(src.plugin_index)) continue;
+                if (!section) {
+                    ImGui::Separator();
+                    ImGui::TextDisabled("%s", tr("source.plugin_sources"));
+                    section = true;
+                }
+                std::string label = src.display_name;
+                label += "  [";
+                label += pm.plugin(src.plugin_index).name;
+                label += "]";
+                label += "##plugin_source_add_";
+                label += src.plugin_id;
+                label += "_";
+                label += src.source_id;
+                if (ImGui::MenuItem(label.c_str())) {
+                    auto ps = pm.create_plugin_source_defaults(src.plugin_id, src.source_id, g_dev);
+                    if (ps) {
+                        SourceId sid = registry.add(ps);
+                        sources.push_back(ps);
+                        CompositionCommand c;
+                        c.type = CompositionCommand::Type::AddLayer;
+                        c.source = sid;
+                        c.name = ps->name;
+                        c.visible = true;
+                        queue.push(c);
+                        g_pending_plugin_source.id = sid;
+                        g_pending_plugin_source.w = (float)src.default_width;
+                        g_pending_plugin_source.h = (float)src.default_height;
+                        g_pending_plugin_source.audio_only =
+                            (src.caps & Z2Z_SOURCE_CAP_AUDIO) != 0 &&
+                            (src.caps & Z2Z_SOURCE_CAP_VIDEO) == 0;
+                        g_pending_plugin_source.plugin_source = true;
+                    }
+                    ImGui::CloseCurrentPopup();
+                }
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("%s / %s", src.plugin_id.c_str(), src.source_id.c_str());
+                }
+            }
         }
         ImGui::Separator();
         if (ImGui::BeginMenu(tr("add.existing_sources"))) {

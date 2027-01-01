@@ -6,15 +6,23 @@
 #include "hotkey_manager.h"
 #include "ffmpeg_installer.h"
 #include "browser_installer.h"
+#include "plugin_manager.h"
+#include "plugin_ui.h"
+#include "updater.h"
 #include <shellapi.h>
 #include <cstring>
 
 namespace z2z {
 
 static bool g_settings_replay_running = false;
+static bool g_settings_outputs_active = false;
 
 void ui_settings_set_replay_running(bool running) {
     g_settings_replay_running = running;
+}
+
+void ui_settings_set_outputs_active(bool active) {
+    g_settings_outputs_active = active;
 }
 
 // 应用到系统（录制中锁定/隐藏窗口）
@@ -198,15 +206,125 @@ static void draw_hotkeys_tab(UIState& st, AppSettings& settings) {
     }
 }
 
+static bool plugin_disabled_in_settings(const AppSettings& settings, const std::string& id) {
+    return std::find(settings.disabled_plugins.begin(), settings.disabled_plugins.end(), id) !=
+           settings.disabled_plugins.end();
+}
+
+static void set_plugin_disabled_in_settings(AppSettings& settings, const std::string& id,
+                                            bool disabled) {
+    if (id.empty()) return;
+    auto it = std::find(settings.disabled_plugins.begin(), settings.disabled_plugins.end(), id);
+    if (disabled) {
+        if (it == settings.disabled_plugins.end()) settings.disabled_plugins.push_back(id);
+    } else if (it != settings.disabled_plugins.end()) {
+        settings.disabled_plugins.erase(it);
+    }
+}
+
+static const char* plugin_state_tr_key(PluginState state) {
+    switch (state) {
+    case PluginState::Loaded: return "plugins.state_enabled";
+    case PluginState::Disabled: return "plugins.state_disabled";
+    case PluginState::SafeMode: return "plugins.state_safe_mode";
+    case PluginState::Faulted: return "plugins.state_faulted";
+    case PluginState::Failed: default: return "plugins.state_failed";
+    }
+}
+
+static ImVec4 plugin_state_color(PluginState state) {
+    switch (state) {
+    case PluginState::Loaded: return ImVec4(0.40f, 1.00f, 0.50f, 1.0f);
+    case PluginState::Disabled: return ImVec4(0.65f, 0.65f, 0.70f, 1.0f);
+    case PluginState::SafeMode: return ImVec4(1.00f, 0.75f, 0.25f, 1.0f);
+    case PluginState::Faulted: return ImVec4(1.00f, 0.55f, 0.25f, 1.0f);
+    case PluginState::Failed: default: return ImVec4(1.00f, 0.35f, 0.35f, 1.0f);
+    }
+}
+
+static void draw_plugins_tab(AppSettings& settings) {
+    PluginManager& mgr = plugin_manager_instance();
+
+    if (mgr.safe_mode()) {
+        ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.25f, 1.0f), "%s", tr("plugins.safe_mode_banner"));
+        ImGui::Separator();
+    }
+
+    if (ImGui::Button(tr("plugins.open_dir"))) {
+        ensure_plugins_directory();
+        const std::wstring dir = plugins_directory();
+        ShellExecuteW(nullptr, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    }
+    ImGui::Spacing();
+    ImGui::TextDisabled("%s", tr("plugins.restart_hint"));
+    ImGui::Spacing();
+
+    const std::vector<PluginView> views = mgr.views();
+    if (views.empty()) {
+        ImGui::TextDisabled("%s", tr("plugins.none"));
+        return;
+    }
+
+    const ImGuiTableFlags flags = ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg |
+                                  ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_NoSavedSettings;
+    if (ImGui::BeginTable("##plugins_tbl", 5, flags)) {
+        ImGui::TableSetupColumn(tr("plugins.col_enabled"), ImGuiTableColumnFlags_WidthFixed, 62.0f);
+        ImGui::TableSetupColumn(tr("plugins.col_name"), ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn(tr("plugins.col_version"), ImGuiTableColumnFlags_WidthFixed, 70.0f);
+        ImGui::TableSetupColumn(tr("plugins.col_author"), ImGuiTableColumnFlags_WidthFixed, 105.0f);
+        ImGui::TableSetupColumn(tr("plugins.col_status"), ImGuiTableColumnFlags_WidthFixed, 180.0f);
+        ImGui::TableHeadersRow();
+
+        for (const auto& v : views) {
+            ImGui::PushID(v.id.c_str());
+            ImGui::TableNextRow();
+
+            ImGui::TableSetColumnIndex(0);
+            bool enabled = !plugin_disabled_in_settings(settings, v.id);
+            if (ImGui::Checkbox("##enabled", &enabled)) {
+                set_plugin_disabled_in_settings(settings, v.id, !enabled);
+            }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("plugins.col_enabled"));
+
+            ImGui::TableSetColumnIndex(1);
+            ImGui::TextUnformatted(v.name.c_str());
+            if (ImGui::IsItemHovered() && !v.description.empty()) {
+                ImGui::SetTooltip("%s", v.description.c_str());
+            }
+            ImGui::TextDisabled("%s: %s", tr("plugins.id"), v.id.c_str());
+
+            ImGui::TableSetColumnIndex(2);
+            ImGui::TextUnformatted(v.version.c_str());
+
+            ImGui::TableSetColumnIndex(3);
+            ImGui::TextUnformatted(v.author.c_str());
+
+            ImGui::TableSetColumnIndex(4);
+            ImGui::TextColored(plugin_state_color(v.state), "%s", tr(plugin_state_tr_key(v.state)));
+            if (!v.reason.empty()) {
+                ImGui::TextWrapped("%s", v.reason.c_str());
+            }
+            ImGui::PopID();
+        }
+        ImGui::EndTable();
+    }
+}
+
 void build_settings_modal(UIState& st, AppSettings& settings, Recorder& recorder, VcamOutput& vcam,
                           Streamer& streamer,
                           const Scene* scene, const std::shared_ptr<UpdateInfo>& update_info) {
     if (!st.show_settings) return;
     bool open = true;
+    ImGuiViewport* main_vp = ImGui::GetMainViewport();
+    if (main_vp) {
+        ImGui::SetNextWindowViewport(main_vp->ID);
+        ImGui::SetNextWindowPos(main_vp->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    }
     ImGui::SetNextWindowSize(ImVec2(860, 520), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowSizeConstraints(ImVec2(860, 500), ImVec2(FLT_MAX, FLT_MAX));
     if (ImGui::Begin(win_title("settings.title", "SettingsWindow").c_str(), &open,
                      ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoCollapse)) {
+        z2z_clamp_floating_window();
         const bool recording = recorder.recording();
         const bool output_locked = recording || vcam.running() || streamer.streaming() || g_settings_replay_running;
 
@@ -223,6 +341,7 @@ void build_settings_modal(UIState& st, AppSettings& settings, Recorder& recorder
         if (ImGui::Selectable(tr("settings.vcam"), st.settings_page == 4)) st.settings_page = 4;
         if (ImGui::Selectable(tr("settings.stream"), st.settings_page == 5)) st.settings_page = 5;
         if (ImGui::Selectable(tr("settings.hotkeys"), st.settings_page == 6)) st.settings_page = 6;
+        if (ImGui::Selectable(tr("settings.plugins"), st.settings_page == 7)) st.settings_page = 7;
         ImGui::EndChild();
         ImGui::PopStyleColor();
         ImGui::SameLine(0.0f, 12.0f);   // 左栏与右栏间距
@@ -232,7 +351,7 @@ void build_settings_modal(UIState& st, AppSettings& settings, Recorder& recorder
 
         // 统一两栏：左标签列固定 175px，右控件列 Stretch（内容区吃满剩余宽度）
         ImGui::BeginChild("##content", ImVec2(ImGui::GetContentRegionAvail().x, content_h));
-        if (st.settings_page != 6) {
+        if (st.settings_page != 6 && st.settings_page != 7) {
         if (ImGui::BeginTable("##settings_tbl", 2, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_NoSavedSettings)) {
             ImGui::TableSetupColumn("##lbl", ImGuiTableColumnFlags_WidthFixed, 320.0f);
             ImGui::TableSetupColumn("##ctl", ImGuiTableColumnFlags_WidthStretch);
@@ -243,9 +362,18 @@ void build_settings_modal(UIState& st, AppSettings& settings, Recorder& recorder
                 prop_cell(tr("settings.auto_check_updates"));
                 ImGui::Checkbox("##autochk", &settings.auto_check_updates);
 
-                // 当前版本 + 手动检查更新
+                // 当前版本 + 更新镜像 + 手动检查更新
                 prop_cell(tr("settings.current_version"));
                 ImGui::TextDisabled("v%s", kAppVersion);
+
+                prop_cell(tr("settings.update_mirror"));
+                char mirror[512] = {};
+                strncpy(mirror, settings.update_mirror_prefix.c_str(), sizeof(mirror) - 1);
+                if (ImGui::InputTextWithHint("##update_mirror", "https://gh-proxy.com/", mirror, sizeof(mirror)))
+                    settings.update_mirror_prefix = mirror;
+                if (!settings.update_mirror_prefix.empty() && !is_valid_update_mirror(settings.update_mirror_prefix))
+                    ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f), "%s", tr("update.mirror_invalid"));
+                ImGui::TextWrapped("%s", tr("settings.update_mirror_hint"));
 
                 UpdateInfo::State up = update_info ? update_info->snapshot() : UpdateInfo::State{};
                 prop_cell(tr("settings.check_now"));
@@ -264,9 +392,25 @@ void build_settings_modal(UIState& st, AppSettings& settings, Recorder& recorder
                     ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f), "%s", up.error_msg.c_str());
                 } else if (up.checked && up.available) {
                     ImGui::TextColored(ImVec4(0.4f, 1.0f, 0.5f, 1.0f), tr("update.found"), up.version.c_str());
-                    ImGui::SameLine();
-                    if (ImGui::SmallButton(tr("update.download"))) {
-                        ShellExecuteW(nullptr, L"open", wide_from_utf8(up.html_url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                    if (up.downloading) {
+                        const float frac = up.total > 0 ? (float)up.downloaded / (float)up.total : 0.0f;
+                        ImGui::ProgressBar(frac, ImVec2(260.0f, 0.0f));
+                        ImGui::SameLine();
+                        if (ImGui::Button(tr("update.cancel"))) cancel_update_download(update_info);
+                        ImGui::TextWrapped("%s", up.download_status.c_str());
+                    } else if (up.update_ready) {
+                        ImGui::TextColored(ImVec4(0.4f, 1.0f, 0.5f, 1.0f), "%s", tr("update.ready_restart"));
+                    } else {
+                        if (output_locked) ImGui::BeginDisabled();
+                        if (ImGui::Button(tr("update.auto_install")))
+                            start_update_download(update_info, settings.update_mirror_prefix, output_locked);
+                        if (output_locked) ImGui::EndDisabled();
+                        ImGui::SameLine();
+                        if (ImGui::Button(tr("update.manual_page")))
+                            ShellExecuteW(nullptr, L"open", wide_from_utf8(up.html_url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                        if (output_locked) ImGui::TextDisabled("%s", tr("update.outputs_active"));
+                        if (up.download_failed && !up.download_error.empty())
+                            ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f), tr("update.failed"), up.download_error.c_str());
                     }
                 } else if (up.checked) {
                     ImGui::TextDisabled(tr("update.uptodate"), up.latest_version.c_str());
@@ -595,8 +739,10 @@ void build_settings_modal(UIState& st, AppSettings& settings, Recorder& recorder
             }
             ImGui::EndTable();
         }
-        } else {
+        } else if (st.settings_page == 6) {
             draw_hotkeys_tab(st, settings);
+        } else {
+            draw_plugins_tab(settings);
         }
         ImGui::EndChild();
 
@@ -646,26 +792,39 @@ void build_update_modal(UIState& st, AppSettings& settings, const std::shared_pt
     }
     if (!st.show_update) return;
 
+    z2z_prepare_modal_center();
     ImGui::OpenPopup(tr("update.title"));
     bool open = true;
     if (ImGui::BeginPopupModal(tr("update.title"), &open, ImGuiWindowFlags_AlwaysAutoResize)) {
+        z2z_clamp_floating_window();
         ImGui::Text(tr("update.current"), kAppVersion);
         ImGui::Text(tr("update.new"), up.version.c_str());
         ImGui::BeginChild("##update_body", ImVec2(420.0f, 180.0f), true);
         ImGui::TextWrapped("%s", up.body.c_str());
         ImGui::EndChild();
 
-        if (ImGui::Button(tr("update.open"))) {
-            ShellExecuteW(nullptr, L"open", wide_from_utf8(up.html_url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-            st.show_update = false;
-        }
-        ImGui::SameLine();
-        if (ImGui::Button(tr("update.close"))) st.show_update = false;
-        ImGui::SameLine();
-        if (ImGui::Button(tr("update.ignore"))) {
-            settings.ignored_update_version = up.version;
-            save_settings(settings, settings_path().c_str());
-            st.show_update = false;
+        if (up.downloading) {
+            const float frac = up.total > 0 ? (float)up.downloaded / (float)up.total : 0.0f;
+            ImGui::ProgressBar(frac, ImVec2(400.0f, 0.0f));
+            ImGui::TextWrapped("%s", up.download_status.c_str());
+            if (ImGui::Button(tr("update.cancel"))) cancel_update_download(update_info);
+        } else if (up.update_ready) {
+            ImGui::TextColored(ImVec4(0.4f, 1.0f, 0.5f, 1.0f), "%s", tr("update.ready_restart"));
+        } else {
+            if (up.download_failed && !up.download_error.empty())
+                ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f), tr("update.failed"), up.download_error.c_str());
+            if (g_settings_outputs_active) ImGui::TextDisabled("%s", tr("update.outputs_active"));
+            if (g_settings_outputs_active) ImGui::BeginDisabled();
+            if (ImGui::Button(tr("update.auto")))
+                start_update_download(update_info, settings.update_mirror_prefix, g_settings_outputs_active);
+            if (g_settings_outputs_active) ImGui::EndDisabled();
+            ImGui::SameLine();
+            if (ImGui::Button(tr("update.manual"))) {
+                ShellExecuteW(nullptr, L"open", wide_from_utf8(up.html_url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                st.show_update = false;
+            }
+            ImGui::SameLine();
+            if (ImGui::Button(tr("update.later"))) st.show_update = false;
         }
         ImGui::EndPopup();
     }

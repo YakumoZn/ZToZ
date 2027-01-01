@@ -12,6 +12,7 @@
 #include "version.h"
 #include "i18n.h"
 #include "ffmpeg_installer.h"
+#include "plugin_ui.h"
 #include <commdlg.h>
 #include <shellapi.h>
 #include <shobjidl.h>
@@ -31,6 +32,38 @@
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
 namespace z2z {
+
+void z2z_prepare_modal_center() {
+    ImGuiViewport* vp = ImGui::GetMainViewport();
+    if (!vp) return;
+    ImGui::SetNextWindowViewport(vp->ID);
+    ImGui::SetNextWindowPos(vp->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+}
+
+void z2z_clamp_floating_window() {
+    if (ImGui::IsWindowDocked()) return;
+    ImGuiViewport* vp = ImGui::GetWindowViewport();
+    if (!vp) vp = ImGui::GetMainViewport();
+    if (!vp) return;
+    const ImVec2 wp = vp->WorkPos;
+    const ImVec2 ws = vp->WorkSize;
+    const ImVec2 pos = ImGui::GetWindowPos();
+    const ImVec2 size = ImGui::GetWindowSize();
+    const float vis_right = (pos.x + size.x < wp.x + ws.x) ? (pos.x + size.x) : (wp.x + ws.x);
+    const float vis_left = (pos.x > wp.x) ? pos.x : wp.x;
+    const float visible = vis_right - vis_left;
+    const bool off_top = pos.y < wp.y;
+    const bool off_h = visible < 80.0f;
+    if ((!off_top && !off_h) || ImGui::IsMouseDragging(ImGuiMouseButton_Left)) return;
+    float nx = pos.x;
+    float ny = pos.y;
+    if (off_h) {
+        if (pos.x + size.x < wp.x + 80.0f) nx = wp.x;
+        else if (pos.x > wp.x + ws.x - 80.0f) nx = wp.x + ws.x - size.x;
+    }
+    if (ny < wp.y) ny = wp.y;
+    ImGui::SetWindowPos(ImVec2(nx, ny));
+}
 
 // ---- 跨面板共享全局状态（声明见 ui_internal.h）----
 HWND g_hwnd = nullptr;
@@ -135,6 +168,7 @@ void ui_shutdown() {
 }
 
 void ui_new_frame() {
+    plugin_ui_new_frame();   // 上一帧已 Present，帧首安全释放插件图像纹理
     ImGui_ImplDX11_NewFrame();
     ImGui_ImplWin32_NewFrame();
     ImGui::NewFrame();
@@ -666,6 +700,7 @@ static void build_menu_bar(UIState& st, SceneCollection& collection, Composition
             ImGui::MenuItem(tr("panel.mixer"), nullptr, &st.show_mixer);
             ImGui::MenuItem(tr("panel.transitions"), nullptr, &st.show_transitions);
             ImGui::MenuItem(tr("panel.controls"), nullptr, &st.show_controls);
+            plugin_ui_build_view_extensions_menu();
             ImGui::Separator();
             ImGui::MenuItem(tr("menu.status_bar"), nullptr, &st.show_status_bar);
             if (ImGui::MenuItem(tr("menu.snap_2d"), nullptr, &settings.snap_2d)) {
@@ -678,6 +713,7 @@ static void build_menu_bar(UIState& st, SceneCollection& collection, Composition
             }
             ImGui::EndMenu();
         }
+        plugin_ui_build_tools_menu();
         if (ImGui::BeginMenu(tr("menu.help"))) {
             if (ImGui::MenuItem(tr("menu.diagnostics"))) {
                 st.show_diagnostics = true;
@@ -686,6 +722,7 @@ static void build_menu_bar(UIState& st, SceneCollection& collection, Composition
             }
             ImGui::EndMenu();
         }
+        plugin_ui_build_top_menus();
         ImGui::EndMainMenuBar();
     }
 }
@@ -761,7 +798,7 @@ static void build_status_bar(const SceneCollection& collection, const Recorder& 
                                    "\xE2\x97\x8F", tr("diag.label_streaming"), hh, mm, ss2);
                 if (streamer.dropped_frames() > 0) {
                     ImGui::SameLine();
-                    ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.3f, 1.0f), "%s",
+                    ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.3f, 1.0f),
                                        tr("stream.dropped"), (unsigned long long)streamer.dropped_frames());
                 }
             } else if (ss == StreamState::Connecting) {
@@ -866,9 +903,11 @@ static void build_comp_modal(UIState& st, SceneCollection& collection, Compositi
                              const Recorder& recorder) {
     if (!st.show_comp_modal) return;
     const char* title = (st.comp_edit_scene < 0) ? tr("scene.new_comp") : tr("scene.comp_settings");
+    z2z_prepare_modal_center();
     ImGui::OpenPopup(title);
     bool open = true;
     if (ImGui::BeginPopupModal(title, &open, ImGuiWindowFlags_AlwaysAutoResize)) {
+        z2z_clamp_floating_window();
         bool recording = recorder.recording();
         ImGui::SetNextItemWidth(240.0f);
         if (st.comp_focus) { ImGui::SetKeyboardFocusHere(-1); st.comp_focus = false; }
@@ -942,9 +981,11 @@ static void build_comp_modal(UIState& st, SceneCollection& collection, Compositi
 
 static void build_rename_scene_modal(UIState& st, CompositionCommandQueue& queue) {
     if (!st.show_rename_scene) return;
+    z2z_prepare_modal_center();
     ImGui::OpenPopup(tr("scene.rename_title"));
     bool open = true;
     if (ImGui::BeginPopupModal(tr("scene.rename_title"), &open, ImGuiWindowFlags_AlwaysAutoResize)) {
+        z2z_clamp_floating_window();
         ImGui::SetNextItemWidth(240.0f);
         if (st.rename_scene_focus) { ImGui::SetKeyboardFocusHere(-1); st.rename_scene_focus = false; }
         bool enter = ImGui::InputText("##rename", st.rename_scene_name, sizeof(st.rename_scene_name), ImGuiInputTextFlags_EnterReturnsTrue);
@@ -970,9 +1011,11 @@ static void build_rename_scene_modal(UIState& st, CompositionCommandQueue& queue
 // ---- 录制失败模态提示 ----
 static void build_rec_error_modal(UIState& st) {
     if (!st.show_rec_error) return;
+    z2z_prepare_modal_center();
     ImGui::OpenPopup(tr("rec.error_title"));
     bool open = true;
     if (ImGui::BeginPopupModal(tr("rec.error_title"), &open, ImGuiWindowFlags_AlwaysAutoResize)) {
+        z2z_clamp_floating_window();
         ImGui::TextWrapped("%s", st.rec_error_msg.c_str());
         ImGui::Separator();
         if (ImGui::Button(tr("rec.error_ok"), ImVec2(120.0f, 0.0f))) st.show_rec_error = false;
@@ -985,11 +1028,13 @@ static void build_rec_error_modal(UIState& st) {
 static void build_ffmpeg_missing_modal(UIState& st, AppSettings& settings) {
     if (!st.show_ffmpeg_modal) return;
     if (st.ffmpeg_modal_open_pending) {
+        z2z_prepare_modal_center();
         ImGui::OpenPopup("##FfmpegMissingModal");
         st.ffmpeg_modal_open_pending = false;
     }
     bool open = true;
     if (ImGui::BeginPopupModal("##FfmpegMissingModal", &open, ImGuiWindowFlags_AlwaysAutoResize)) {
+        z2z_clamp_floating_window();
         ImGui::TextColored(ImVec4(1.0f, 0.5f, 0.3f, 1.0f), "%s", tr("ffmpeg.not_found"));
         ImGui::Separator();
 
@@ -1045,11 +1090,13 @@ static void build_vcam_reg_modal(UIState& st, VcamOutput& vcam) {
     if (!st.show_vcam_reg_modal) return;
     const std::string title = std::string(tr("vcam.reg_modal_title")) + "###VcamRegModal";
     if (st.vcam_reg_modal_open_pending) {
+        z2z_prepare_modal_center();
         ImGui::OpenPopup(title.c_str());
         st.vcam_reg_modal_open_pending = false;
     }
     bool open = true;
     if (ImGui::BeginPopupModal(title.c_str(), &open, ImGuiWindowFlags_AlwaysAutoResize)) {
+        z2z_clamp_floating_window();
         ImGui::TextWrapped("%s", tr("vcam.reg_prompt"));
         ImGui::Separator();
         if (ImGui::Button(tr("vcam.reg_and_start"), ImVec2(200.0f, 0.0f))) {
@@ -1126,6 +1173,7 @@ static void build_diagnostics_window(UIState& st, const SceneCollection& collect
         ImGui::End();
         return;
     }
+    z2z_clamp_floating_window();
 
     static std::string s_gpu;
     if (s_gpu.empty()) s_gpu = diag_gpu_name(g_dev);
@@ -1261,6 +1309,10 @@ void ui_build(UIState& st, SceneCollection& collection, CompositionCommandQueue&
               AudioMixer& mixer,
               const std::shared_ptr<UpdateInfo>& update_info) {
     st.ui_gesture_active = false;
+    extern SourceRegistry* g_ui_source_registry;
+    extern std::vector<std::shared_ptr<Z2ZSource>>* g_ui_source_list;
+    g_ui_source_registry = &registry;
+    g_ui_source_list = &source_list;
 
     // 语言切换延迟到帧首应用：避免帧中 i18n_load() 清空 g_strings 使已返回的 tr() 指针失效（切中文崩溃根因）
     if (!st.pending_language.empty()) {
@@ -1299,6 +1351,7 @@ void ui_build(UIState& st, SceneCollection& collection, CompositionCommandQueue&
     if (st.show_mixer) build_mixer_panel(st, *scene, queue, mixer);
     if (st.show_transitions) build_transitions_panel(st, settings);
     if (st.show_controls) build_controls_panel(recorder, vcam, streamer, replay, settings, st, scene_tex, scene, canvas_w, canvas_h);
+    plugin_ui_render_panels();
 
     // ---- 底部状态栏（ViewportSideBar：固定于主视口底边）----
     if (st.show_status_bar) {
@@ -1334,6 +1387,7 @@ void ui_build(UIState& st, SceneCollection& collection, CompositionCommandQueue&
     }
 
     ui_settings_set_replay_running(replay.running());
+    ui_settings_set_outputs_active(recorder.recording() || vcam.running() || streamer.streaming() || replay.running());
     build_settings_modal(st, settings, recorder, vcam, streamer, scene, update_info);
     build_comp_modal(st, collection, queue, recorder);
     build_rename_scene_modal(st, queue);
@@ -1343,6 +1397,29 @@ void ui_build(UIState& st, SceneCollection& collection, CompositionCommandQueue&
     build_vcam_reg_modal(st, vcam);
     build_diagnostics_window(st, collection, recorder, vcam, streamer, replay, settings,
                              canvas_w, canvas_h, canvas_fps);
+
+    // 插件确认弹窗必须挂在稳定的窗口 ID 作用域内；否则多视口下会落到浮动面板/
+    // FallbackWindow 的 ID 栈，出现“只有灰罩、看不到弹窗”。
+    {
+        ImGuiViewport* main_vp = ImGui::GetMainViewport();
+        if (main_vp) {
+            ImGui::SetNextWindowViewport(main_vp->ID);
+            ImGui::SetNextWindowPos(main_vp->GetCenter(), ImGuiCond_Always);
+            ImGui::SetNextWindowSize(ImVec2(1.0f, 1.0f), ImGuiCond_Always);
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowMinSize, ImVec2(1.0f, 1.0f));
+            ImGui::Begin("##z2z_plugin_confirm_host", nullptr,
+                         ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs |
+                         ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoDocking |
+                         ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
+                         ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoNav);
+            plugin_ui_render_confirm_dialogs();
+            ImGui::End();
+            ImGui::PopStyleVar(2);
+        } else {
+            plugin_ui_render_confirm_dialogs();
+        }
+    }
 
     // 显式手势状态：任一 ImGui 控件激活、视口左键拖拽、或右键拖摄像机
     st.ui_gesture_active = ImGui::IsAnyItemActive() || g_drag_layer != 0 || g_cam_drag || g_resize_active;

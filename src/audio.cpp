@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "audio.h"
+#include "plugin_manager.h"
 #include "settings.h"
 #include "media_source.h"
 #include "browser_source.h"
@@ -474,6 +475,11 @@ void AudioMixer::process_layer_effects(const Layer* l, float* interleaved, size_
     // 音频线程：按效果栈顺序串行执行（无锁、无 heap 分配、无 ImGui）
     for (auto& fx : l->effects) {
         if (!fx.enabled) continue;
+        if (fx.type == EffectType::PluginComponent) {
+            // 插件音频 DSP：宿主包 SEH，回调后清洗 NaN/Inf。
+            plugin_manager_instance().process_component_audio(l->id, fx, interleaved, (int)frames, 48000);
+            continue;
+        }
         const IEffectHandler* h = find_effect_handler(fx.type);
         if (!h) continue;
         auto& st = dsp_states_[fx.instance_id];
@@ -563,6 +569,12 @@ void AudioMixer::mix(const Scene* scene, const SceneCollection* collection,
     clamp_buf(dst);
     clamp_buf(desktop_bus);
     clamp_buf(mic_bus);
+
+    // 向插件组件的 on_tick 发布当前音频层电平（渲染线程下一帧读取）。
+    for (const auto& kv : levels_) {
+        plugin_manager_instance().set_audio_level(kv.first,
+                                                   std::max(kv.second.first, kv.second.second));
+    }
 }
 
 void AudioMixer::mix_into(const Scene* scene, const SceneCollection* collection,
@@ -630,6 +642,32 @@ void AudioMixer::mix_into(const Scene* scene, const SceneCollection* collection,
                     dst[i * 2 + 1] += mono * rg;
                 }
             }
+            continue;
+        }
+
+        // 插件自定义源图层（视频/音频同源，音频走本分支）
+        if (auto* ps = dynamic_cast<PluginSource*>(l->source.get())) {
+            if (!ps->source_has_audio()) continue;
+            float peakL = 0.0f, peakR = 0.0f;
+            if (l->visible && !l->audio_muted) {
+                const float* snap = tick_snapshot(ps, frames, [&](float* d, size_t n) {
+                    ps->read_audio(d, n);
+                });
+                std::copy(snap, snap + frames * 2, src.data());
+                const float vol = l->audio_volume;
+                for (size_t i = 0; i < frames * 2; ++i) src[i] *= vol;
+                process_layer_effects(l.get(), src.data(), frames);
+                if (!l->is_3d) add_audio(src.data(), false, 0, 0, Bus::Desktop, peakL, peakR);
+                else {
+                    float lg = 0.0f, rg = 0.0f;
+                    spatial_gain(l.get(), scene, z0, &lg, &rg);
+                    add_audio(src.data(), true, lg, rg, Bus::Desktop, peakL, peakR);
+                }
+            }
+            auto& p = levels_[l->id];
+            p.first = std::max(peakL, p.first * 0.85f);
+            p.second = std::max(peakR, p.second * 0.85f);
+            if (levels) levels->push_back({p.first, p.second});
             continue;
         }
 

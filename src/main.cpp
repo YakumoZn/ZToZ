@@ -7,6 +7,7 @@
 #include <memory>
 #include <vector>
 #include <mutex>
+#include <atomic>
 #include <cstdio>
 #include <cwchar>
 
@@ -32,6 +33,8 @@
 #include "tray_icon.h"
 #include "region_selector.h"
 #include "mouse_highlight.h"
+#include "plugin_manager.h"
+#include "plugin_ui.h"
 
 #include <gdiplus.h>
 #include <mfapi.h>
@@ -54,6 +57,7 @@ using namespace DirectX;
 #define IDI_APP_ICON 101
 
 static bool g_running = true;
+static std::atomic<int> g_pending_plugin_hotkey{0};
 static TrayIcon g_tray;
 static AppSettings* g_settings_ptr = nullptr;
 namespace z2z { HotkeyManager g_hotkeys; MouseHighlight g_mouse_highlight; }
@@ -66,6 +70,18 @@ static ID3D11Texture2D* g_back_tex = nullptr;
 
 static std::mutex g_drop_mutex;
 static std::vector<std::wstring> g_drop_files;
+
+static bool command_line_has_flag(const wchar_t* flag) {
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!argv) return false;
+    bool found = false;
+    for (int i = 1; i < argc; ++i) {
+        if (wcscmp(argv[i], flag) == 0) { found = true; break; }
+    }
+    LocalFree(argv);
+    return found;
+}
 
 static std::wstring lower_extension(const std::wstring& path) {
     const size_t dot = path.find_last_of(L'.');
@@ -195,8 +211,13 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     if (m == WM_HOTKEY) {
-        int i = (int)w - 0x1000;
-        if (i >= 0 && i < 5) g_pending_action = i + 1;
+        const int i = (int)w - 0x1000;
+        const auto& entries = g_hotkeys.entries();
+        if (i >= 0 && i < (int)entries.size()) {
+            const int action = entries[(size_t)i].action;
+            if (action >= kPluginHotkeyActionBase) g_pending_plugin_hotkey.store(action);
+            else if (action >= 1 && action <= 5) g_pending_action = action;
+        }
         return 0;
     }
     if (m == WM_CLOSE) {
@@ -402,6 +423,27 @@ int main() {
         if (wcsstr(cl, L"--vcam-unregister")) return vcam_exec_regsvr_direct(true) ? 0 : 1;
     }
 
+    // 自动更新极早拦截：此时尚未初始化 D3D11 / ImGui / 插件。
+    {
+        int argc = 0;
+        LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+        if (argv) {
+            if (argc > 1 && wcscmp(argv[1], L"--apply-update") == 0) {
+                const int rc = run_update_apply_cli(argc, argv);
+                LocalFree(argv);
+                return rc;
+            }
+            bool cleanup = false;
+            for (int i = 1; i < argc; ++i) {
+                if (wcscmp(argv[i], L"--cleanup-update") == 0) { cleanup = true; break; }
+            }
+            LocalFree(argv);
+            if (cleanup) run_update_cleanup_cli();
+        }
+    }
+
+    const bool safe_mode = command_line_has_flag(L"--safe-mode");
+
     SetConsoleOutputCP(CP_UTF8);
     SetConsoleCP(CP_UTF8);
     diag_init_capture(exe_dir());
@@ -462,8 +504,10 @@ int main() {
         return 2;
     }
     ui_init(hwnd, dev, ctx);
+    plugin_ui_init(dev, ctx);
     diag_log("env", "ZToZ %s | Windows %s | GPU %s",
              kAppVersion, diag_windows_version().c_str(), diag_gpu_name(dev).c_str());
+    plugin_manager_instance().initialize(hwnd, &settings, safe_mode);
 
     // 离屏净画面（画布尺寸来自设置）
     int canvas_w = settings.canvas_width, canvas_h = settings.canvas_height;
@@ -685,11 +729,80 @@ int main() {
             eff_fps = canvas_fps;
         }
 
+        {
+            Z2zRuntimeState rs{};
+            rs.struct_size = (uint32_t)sizeof(Z2zRuntimeState);
+            rs.api_version = Z2Z_PLUGIN_API_VERSION;
+            rs.app_version = kAppVersion;
+            rs.canvas_width = (uint32_t)eff_w;
+            rs.canvas_height = (uint32_t)eff_h;
+            rs.canvas_fps = (uint32_t)eff_fps;
+            rs.scene_count = (uint32_t)collection.scenes.size();
+            Scene* active_scene = collection.active();
+            rs.active_scene_id = active_scene ? active_scene->id : 0u;
+            if (active_scene) {
+                std::snprintf(rs.active_scene, sizeof(rs.active_scene), "%s",
+                              active_scene->name.c_str());
+            }
+            rs.recording = !recorder.recording() ? 0u : (recorder.paused() ? 2u : 1u);
+            rs.streaming = static_cast<uint32_t>(streamer.state());
+            rs.virtual_camera = vcam.running() ? 1u : 0u;
+            rs.multi_track_audio = settings.record_multitrack_audio ? 1u : 0u;
+            plugin_manager_instance().update_runtime_state(rs);
+        }
+        {
+            const int plugin_hotkey = g_pending_plugin_hotkey.exchange(0);
+            if (plugin_hotkey != 0)
+                plugin_manager_instance().dispatch_hotkey_action(plugin_hotkey);
+        }
+
         ui_new_frame();
         ui_build(ui_state, collection, queue, source_list, sources, all_textures, recorder, vcam, streamer, replay, scene_srv, scene_tex, eff_w, eff_h, eff_fps, settings, history, mixer, update_info);
 
+        // 自动更新器已完成下载/校验/解压并启动 z2z_updater.exe：本进程优雅退出，
+        // 让 updater 等待旧进程释放 exe/插件 DLL 后完成原地替换。
+        if (update_info && update_info->take_restart_request()) {
+            g_running = false;
+            break;
+        }
+
         // 设置中关闭回放缓冲时，安全停止正在运行的实例
         if (replay.running() && !settings.replay_buffer_enabled) replay.stop();
+
+        // 插件宿主 API 的启停/切场景请求统一在本帧边界落地，复用现有 UI 动作与过渡逻辑。
+        {
+            const PluginPendingActions actions = plugin_manager_instance().take_pending_actions();
+            Scene* action_scene = collection.active();
+            if (actions.stream > 0) {
+                if (!streamer.streaming()) {
+                    AppSettings eff = settings;
+                    plugin_manager_instance().apply_session_stream_target(eff);
+                    ui_action_toggle_stream(ui_state, eff, streamer, action_scene);
+                }
+            } else if (actions.stream < 0) {
+                if (streamer.state() != StreamState::Idle) streamer.stop();
+            }
+            if (actions.recording > 0) {
+                if (!recorder.recording())
+                    ui_action_toggle_record(ui_state, settings, recorder, action_scene);
+            } else if (actions.recording < 0) {
+                if (recorder.recording())
+                    ui_action_toggle_record(ui_state, settings, recorder, action_scene);
+            }
+            for (const auto& scene_name : actions.switch_scenes) {
+                bool found = false;
+                for (int si = 0; si < (int)collection.scenes.size(); ++si) {
+                    if (collection.scenes[(size_t)si].name == scene_name) {
+                        ui_switch_scene(ui_state, collection, queue, si);
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    diag_log("plugin", "switch_scene: scene '%s' not found", scene_name.c_str());
+                }
+            }
+        }
 
         // 场景列表/热键切场景：先对当前 scene_tex 保存上一帧快照，再让命令队列切换
         bool transition_started = false;
@@ -888,6 +1001,13 @@ int main() {
 
     // 关闭前自动保存工作区
     save_project(workspace_path.c_str(), collection);
+
+    // 插件关闭顺序：广播 APP_CLOSING -> 释放插件 UI 纹理 -> 逆序 shutdown/FreeLibrary。
+    // 必须在 D3D11 设备与 ImGui 上下文销毁前完成。
+    plugin_manager_instance().broadcast_app_closing();
+    plugin_ui_release_all_textures();
+    plugin_manager_instance().shutdown();
+    plugin_ui_shutdown();
 
     recorder.shutdown();
     replay.shutdown();

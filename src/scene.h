@@ -42,6 +42,11 @@ struct Z2ZSource {
     virtual ~Z2ZSource() = default;
     virtual HRESULT begin_read(ID3D11ShaderResourceView*& srv) = 0;
     virtual void end_read() = 0;
+    // 5.0-C1：自定义源与现有内置源的能力/Alpha 标记。
+    virtual bool source_is_plugin() const { return false; }
+    virtual bool source_has_video() const { return true; }
+    virtual bool source_has_audio() const { return false; }
+    virtual bool source_premultiplied() const { return true; }
 };
 
 // 静态源（程序化纹理 / 导入图片）
@@ -122,6 +127,13 @@ public:
     std::shared_ptr<Z2ZSource> get(SourceId id) const {
         auto it = map_.find(id);
         return it != map_.end() ? it->second : nullptr;
+    }
+    std::shared_ptr<Z2ZSource> remove(SourceId id) {
+        auto it = map_.find(id);
+        if (it == map_.end()) return nullptr;
+        auto s = it->second;
+        map_.erase(it);
+        return s;
     }
 private:
     std::unordered_map<SourceId, std::shared_ptr<Z2ZSource>> map_;
@@ -286,6 +298,13 @@ struct Layer {
     bool is_comp = false;
     SceneId nested_scene_id = 0;
 
+    // 5.0-C1 插件自定义源字段（source 正常时为 PluginSource；缺插件时 source 为空并保留原始参数）
+    bool is_plugin_source = false;
+    bool plugin_source_missing = false;
+    std::string plugin_source_plugin_id;
+    std::string plugin_source_id;
+    nlohmann::json plugin_source_params = nlohmann::json::object();
+
     // ---- 单 Pass 视觉滤镜（不透明度保留核心属性；其余迁入效果栈）----
     float opacity = 1.0f;                       // 不透明度 [0,1]
     std::vector<LayerEffect> effects;           // 可扩展效果栈（裁剪/色度键/未来调色模糊等）
@@ -361,13 +380,20 @@ struct Layer {
         return nullptr;
     }
     // 图层能力判定（效果隔离用）
-    bool has_visual() const { return !is_null && !is_audio; }
+    bool has_visual() const {
+        if (is_null || is_audio) return false;
+        if (((is_plugin_source) || (source && source->source_is_plugin())) &&
+            source && !source->source_has_video())
+            return false;
+        return true;
+    }
     bool has_audio() const {
         if (is_audio) return true;
         if (is_media) return true;
         if (is_browser) return true;
         if (is_window) return window_props.capture_audio;
         if (is_game) return game_props.capture_audio;
+        if (source && source->source_has_audio()) return true;
         return false;
     }
     // 源像素尺寸（裁剪换算用；源尺寸未知/过小回退 layer w/h）

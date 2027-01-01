@@ -13,7 +13,12 @@ struct Layer;         // 前置声明（scene.h）
 struct VisualParams;  // 前置声明（effect.h）
 
 // ---- 效果数据结构 ----
-enum class EffectType { Crop, ChromaKey, AudioGain, AudioGate, AudioCompressor, ColorCorrection, RoundedRect, Blur, ShapeMask, DropShadow };
+enum class EffectType { Crop, ChromaKey, AudioGain, AudioGate, AudioCompressor, ColorCorrection, RoundedRect, Blur, ShapeMask, DropShadow, PluginComponent };
+
+// 5.0-B：插件组件通过 AddLayerEffect 命令入栈时使用的临时效果类型令牌。
+// UI 入栈后由插件管理器在进入 UI/渲染/保存前归一化为 EffectType::PluginComponent，
+// 避免改动既有 command.cpp 的 AddLayerEffect 逻辑，同时允许多个组件同层共存。
+inline constexpr int kPluginComponentEffectTypeBase = 10000;
 
 enum EffectTargetFlags : uint32_t {
     TargetVisual = 1u << 0,
@@ -114,6 +119,12 @@ struct LayerEffect {
     BlurEffectParams blur;
     ShapeMaskEffectParams shape_mask;
     DropShadowEffectParams drop_shadow;
+    // 插件组件（5.0-B）：plugin_id/component_id 与 params 均持久化到 .z2z。
+    // plugin_missing 为运行时标志，不写入工程文件；缺插件时 params 原样保留。
+    std::string plugin_id;
+    std::string component_id;
+    nlohmann::json plugin_params = nlohmann::json::object();
+    bool plugin_missing = false;
 };
 
 // 音频 DSP 内部运行状态（按 instance_id 存放在音频引擎侧；音频线程独占，严禁在 LayerEffect 上修改）

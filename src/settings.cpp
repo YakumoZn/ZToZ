@@ -1,5 +1,6 @@
 #include "settings.h"
 #include "diagnostics.h"
+#include "updater.h"
 #include <nlohmann/json.hpp>
 #include <fstream>
 #include <cstdio>
@@ -65,6 +66,7 @@ bool load_settings(AppSettings& s, const wchar_t* path) {
     if (j.contains("auto_check_updates")) s.auto_check_updates = j["auto_check_updates"].get<bool>();
     else if (j.contains("check_updates"))   s.auto_check_updates = j["check_updates"].get<bool>();   // 兼容旧 config.json
     if (j.contains("ignored_update_version")) s.ignored_update_version = j["ignored_update_version"].get<std::string>();
+    if (j.contains("update_mirror_prefix")) s.update_mirror_prefix = normalize_update_mirror(j["update_mirror_prefix"].get<std::string>());
     if (j.contains("canvas_width"))       s.canvas_width = j["canvas_width"].get<int>();
     if (j.contains("canvas_height"))      s.canvas_height = j["canvas_height"].get<int>();
     if (j.contains("fps"))                s.fps = j["fps"].get<int>();
@@ -119,6 +121,14 @@ bool load_settings(AppSettings& s, const wchar_t* path) {
     }
     s.close_to_tray = j.value("close_to_tray", false);
     s.mouse_highlight_enabled = j.value("mouse_highlight_enabled", false);
+    if (j.contains("disabled_plugins") && j["disabled_plugins"].is_array()) {
+        s.disabled_plugins.clear();
+        for (const auto& item : j["disabled_plugins"]) {
+            if (!item.is_string()) continue;
+            const std::string id = item.get<std::string>();
+            if (!id.empty()) s.disabled_plugins.push_back(id);
+        }
+    }
     if (j.contains("ui_bottom_h"))        s.ui_bottom_h = j["ui_bottom_h"].get<float>();
     if (j.contains("ui_props_w"))         s.ui_props_w = j["ui_props_w"].get<float>();
     if (j.contains("ui_scenes_w"))        s.ui_scenes_w = j["ui_scenes_w"].get<float>();
@@ -139,6 +149,7 @@ bool save_settings(const AppSettings& s, const wchar_t* path) {
     j["language"] = s.language;
     j["auto_check_updates"] = s.auto_check_updates;
     j["ignored_update_version"] = s.ignored_update_version;
+    j["update_mirror_prefix"] = normalize_update_mirror(s.update_mirror_prefix);
     j["canvas_width"] = s.canvas_width;
     j["canvas_height"] = s.canvas_height;
     j["fps"] = s.fps;
@@ -176,6 +187,9 @@ bool save_settings(const AppSettings& s, const wchar_t* path) {
     j["hotkey_bindings"] = hb;
     j["close_to_tray"] = s.close_to_tray;
     j["mouse_highlight_enabled"] = s.mouse_highlight_enabled;
+    json disabled = json::array();
+    for (const auto& id : s.disabled_plugins) disabled.push_back(id);
+    j["disabled_plugins"] = disabled;
     j["ui_bottom_h"] = s.ui_bottom_h;
     j["ui_props_w"] = s.ui_props_w;
     j["ui_scenes_w"] = s.ui_scenes_w;

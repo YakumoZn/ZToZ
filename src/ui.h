@@ -158,6 +158,7 @@ SourceId ui_import_image_file(const std::wstring& path,
                               std::vector<ID3D11ShaderResourceView*>& textures);
 // 设置页视频锁：由 ui_build 每帧同步回放缓冲运行态（设置弹窗签名不含 ReplayBuffer）。
 void ui_settings_set_replay_running(bool running);
+void ui_settings_set_outputs_active(bool active);
 
 bool ui_load_project_file(const std::wstring& path, UIState& st, SceneCollection& collection,
                           SourceRegistry& registry,

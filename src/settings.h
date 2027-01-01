@@ -1,6 +1,7 @@
 #pragma once
 #include <string>
 #include <map>
+#include <vector>
 #include <Windows.h>
 
 // 旧 SDK 未声明该常量（需 _WIN32_WINNT >= 0x0A00），手动补定义
@@ -20,6 +21,7 @@ struct AppSettings {
     std::string language = "en-US";   // 语言（lang/<language>.json），默认英文
     bool auto_check_updates = true;   // 启动时自动检查更新（旧字段名 check_updates）
     std::string ignored_update_version; // 已跳过提示的版本
+    std::string update_mirror_prefix; // 更新加速镜像前缀（空 = GitHub 直连；仅 http:// / https://）
 
     // 视频
     int canvas_width = 1280;
@@ -62,6 +64,7 @@ struct AppSettings {
     // 全局热键（仅存 config.json）
     bool hotkeys_enabled = true;
     std::map<std::string, HotkeyBinding> hotkey_bindings;   // id -> (mods, vk)，含未注册未知 ID（向后兼容保留）
+    std::vector<std::string> disabled_plugins;             // 被用户禁用的插件 ID（重启后生效）
 
     // 系统托盘
     bool close_to_tray = false;       // 关闭窗口缩到托盘（默认关，保持直接退出）

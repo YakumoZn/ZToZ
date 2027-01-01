@@ -1,5 +1,7 @@
 #define NOMINMAX
 #include "project.h"
+#include "plugin_manager.h"
+#include "diagnostics.h"
 #include "image.h"
 #include "settings.h"
 #include "text_source.h"
@@ -188,12 +190,16 @@ static GameCaptureProps game_props_from_json(const json& j) {
     return p;
 }
 static json effect_to_json(const LayerEffect& e) {
+    LayerEffect le = e;
+    // 5.0-B：UI 通过 AddLayerEffect 入栈的插件组件使用临时效果令牌；
+    // 保存/撤销快照前先归一化为 PluginComponent 并补齐组件元信息。
+    plugin_manager_instance().normalize_effect(le);
     json j;
-    j["id"] = e.instance_id;
-    const IEffectHandler* h = find_effect_handler(e.type);
+    j["id"] = le.instance_id;
+    const IEffectHandler* h = find_effect_handler(le.type);
     j["type"] = h ? h->descriptor().id_str : "crop";
-    j["enabled"] = e.enabled;
-    if (h) h->serialize_params(e, j);
+    j["enabled"] = le.enabled;
+    if (h) h->serialize_params(le, j);
     return j;
 }
 // 返回 false 表示未知效果器/畸形效果数据：安全跳过，保留图层其余效果。
@@ -417,6 +423,12 @@ static void load_layer(const json& lj, Scene& scene,
     l->is_camera = lj.value("is_camera", false);
     if (l->is_camera && lj.contains("camera") && lj["camera"].is_object())
         l->camera_props = camera_from_json(lj["camera"]);
+    l->is_plugin_source = lj.value("is_plugin_source", false);
+    if (l->is_plugin_source) {
+        l->plugin_source_plugin_id = lj.value("plugin_id", "");
+        l->plugin_source_id = lj.value("source_id", "");
+        if (lj.contains("params")) l->plugin_source_params = lj["params"];
+    }
     l->opacity = lj.value("opacity", 1.0f);
     // 效果栈反序列化 + 旧工程迁移（100% 兼容旧 .z2z）
     if (lj.contains("effects") && lj["effects"].is_array()) {
@@ -462,7 +474,21 @@ static void load_layer(const json& lj, Scene& scene,
     l->rotation_deg = get_vec3(lj.value("rotation", json::array()), l->rotation_deg);
     l->scale = get_vec3(lj.value("scale", json::array()), l->scale);
     l->anchor_point = get_vec3(lj.value("anchor_point", json::array()), l->anchor_point);
-    if (l->is_solid) {
+    if (l->is_plugin_source) {
+        auto ps = plugin_manager_instance().create_plugin_source(
+            l->plugin_source_plugin_id, l->plugin_source_id, l->plugin_source_params, device);
+        if (ps) {
+            registry.add(ps);
+            source_list.push_back(ps);
+            l->source = ps;
+            l->plugin_source_missing = false;
+        } else {
+            l->plugin_source_missing = true;
+            l->source = nullptr;
+            diag_log("plugin", "missing source preserved: %s/%s",
+                     l->plugin_source_plugin_id.c_str(), l->plugin_source_id.c_str());
+        }
+    } else if (l->is_solid) {
         auto solid = std::make_shared<SolidColorSource>();
         solid->name = lj.value("source_name", "Solid");
         l->source = solid;
@@ -729,6 +755,19 @@ std::string serialize_collection(SceneCollection& collection) {
             if (l->is_game) lj["game_props"] = game_props_to_json(l->game_props);
             lj["is_camera"] = l->is_camera;
             if (l->is_camera) lj["camera"] = camera_to_json(l->camera_props);
+            const PluginSource* ps = l->source ? dynamic_cast<PluginSource*>(l->source.get()) : nullptr;
+            if (l->is_plugin_source || ps) {
+                lj["is_plugin_source"] = true;
+                if (ps) {
+                    lj["plugin_id"] = ps->plugin_id();
+                    lj["source_id"] = ps->source_id();
+                    lj["params"] = ps->params();
+                } else {
+                    lj["plugin_id"] = l->plugin_source_plugin_id;
+                    lj["source_id"] = l->plugin_source_id;
+                    lj["params"] = l->plugin_source_params;
+                }
+            }
             lj["opacity"] = l->opacity;
             lj["effects"] = json::array();
             for (auto& e : l->effects) lj["effects"].push_back(effect_to_json(e));
@@ -787,6 +826,9 @@ bool load_project(const wchar_t* path, SceneCollection& collection, SourceRegist
     catch (...) { return false; }
 
     if (!j.is_object()) return false;
+    // 切换/重载工程：先销毁旧工程的组件实例与自定义源实例；新实例由下一帧同步按需重建。
+    plugin_manager_instance().release_all_component_instances();
+    plugin_manager_instance().release_all_source_runtimes();
     std::unordered_map<std::string, std::shared_ptr<Z2ZSource>> file_map;
     const int version = json_int(j, "version", 1);
     try {
@@ -911,6 +953,12 @@ static void load_layer_match(const json& lj, Scene& scene,
     l->is_camera = lj.value("is_camera", false);
     if (l->is_camera && lj.contains("camera") && lj["camera"].is_object())
         l->camera_props = camera_from_json(lj["camera"]);
+    l->is_plugin_source = lj.value("is_plugin_source", false);
+    if (l->is_plugin_source) {
+        l->plugin_source_plugin_id = lj.value("plugin_id", "");
+        l->plugin_source_id = lj.value("source_id", "");
+        if (lj.contains("params")) l->plugin_source_params = lj["params"];
+    }
     l->opacity = lj.value("opacity", 1.0f);
     // 效果栈反序列化 + 旧工程迁移（100% 兼容旧 .z2z）
     if (lj.contains("effects") && lj["effects"].is_array()) {
@@ -956,7 +1004,19 @@ static void load_layer_match(const json& lj, Scene& scene,
     l->rotation_deg = get_vec3(lj.value("rotation", json::array()), l->rotation_deg);
     l->scale = get_vec3(lj.value("scale", json::array()), l->scale);
     l->anchor_point = get_vec3(lj.value("anchor_point", json::array()), l->anchor_point);
-    if (l->is_solid) {
+    if (l->is_plugin_source) {
+        auto ps = plugin_manager_instance().create_plugin_source(
+            l->plugin_source_plugin_id, l->plugin_source_id, l->plugin_source_params, device);
+        if (ps) {
+            l->source = ps;
+            l->plugin_source_missing = false;
+        } else {
+            l->plugin_source_missing = true;
+            l->source = nullptr;
+            diag_log("plugin", "missing source preserved: %s/%s",
+                     l->plugin_source_plugin_id.c_str(), l->plugin_source_id.c_str());
+        }
+    } else if (l->is_solid) {
         auto solid = std::make_shared<SolidColorSource>();
         solid->name = lj.value("source_name", "Solid");
         l->source = solid;
@@ -1003,6 +1063,9 @@ bool deserialize_collection(const std::string& text, SceneCollection& collection
     catch (...) { return false; }
 
     if (!j.is_object()) return false;
+    // 撤销/重做/历史快照恢复：旧组件实例/自定义源实例先销毁，随后按新效果栈重建。
+    plugin_manager_instance().release_all_component_instances();
+    plugin_manager_instance().release_all_source_runtimes();
     const int version = json_int(j, "version", 1);
     try {
         if (version >= 2 && j.contains("scenes") && j["scenes"].is_array()) {

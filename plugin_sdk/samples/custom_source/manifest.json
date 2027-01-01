@@ -1,0 +1,10 @@
+{
+  "id": "com.z2z.custom_source",
+  "name": "Custom Source Sample",
+  "version": "1.0.0",
+  "author": "ZToZ",
+  "description": "ZToZ v0.5.0 5.0-C1 pure C custom source sample: scrolling color bars (VIDEO) plus dynamic menu and confirm dialog.",
+  "entry": "custom_source.dll",
+  "api_version": 1,
+  "top_menu": false
+}

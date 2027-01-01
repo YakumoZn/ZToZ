@@ -8,6 +8,7 @@
 #include "mouse_highlight.h"
 #include "capture.h"
 #include "texture.h"
+#include "diagnostics.h"
 #include <d3dcompiler.h>
 #include <algorithm>
 #include <cstdint>
@@ -57,6 +58,26 @@ static const Vertex kQuad3D[4] = {
 };
 static const uint16_t kIndices[6] = {0, 1, 2, 2, 1, 3};
 
+// 运行时变换只落在临时 Layer 上，原图层/工程字段保持不动。
+static void apply_runtime_transform(const Z2zLayerRuntimeTransform& rt, const Layer& base,
+                                    Layer& out) {
+    out.id = base.id;
+    out.parent_id = base.parent_id;
+    out.is_3d = base.is_3d;
+    out.anchor_to_world = base.anchor_to_world;
+    out.anchor_point = base.anchor_point;
+    out.x = rt.pos_2d[0];
+    out.y = rt.pos_2d[1];
+    out.w = rt.size_2d[0];
+    out.h = rt.size_2d[1];
+    out.rot_deg = rt.rot_2d_deg;
+    out.position = XMFLOAT3{rt.pos_3d[0], rt.pos_3d[1], rt.pos_3d[2]};
+    out.rotation_deg = XMFLOAT3{rt.rot_3d_deg[0], rt.rot_3d_deg[1], rt.rot_3d_deg[2]};
+    out.scale = XMFLOAT3{rt.scale_3d[0], rt.scale_3d[1], rt.scale_3d[2]};
+    out.opacity = rt.opacity;
+    out.visible = rt.visible != 0;
+}
+
 static ID3D11Buffer* make_buffer(ID3D11Device* dev, const void* data, UINT bytes, UINT bind) {
     D3D11_BUFFER_DESC bd{};
     bd.ByteWidth = bytes;
@@ -70,13 +91,14 @@ static ID3D11Buffer* make_buffer(ID3D11Device* dev, const void* data, UINT bytes
 }
 
 // 从图层构建单 Pass 视觉滤镜参数（裁剪/色度键从效果栈换算，归一化含 >=1px 保护）
-static VisualParams make_visual_params(const std::shared_ptr<Layer>& l, bool y_flip) {
+static VisualParams make_visual_params(const std::shared_ptr<Layer>& l, bool y_flip,
+                                       float opacity_override = -1.0f) {
     VisualParams p;
     auto fc = [](float v, float lo, float hi, float def) {
         if (!std::isfinite(v)) return def;
         return v < lo ? lo : (v > hi ? hi : v);
     };
-    p.opacity = fc(l->opacity, 0.0f, 1.0f, 1.0f);
+    p.opacity = fc(opacity_override >= 0.0f ? opacity_override : l->opacity, 0.0f, 1.0f, 1.0f);
     float cl, cr, ct, cb; l->crop_normalized(cl, cr, ct, cb);
     p.crop_left = cl; p.crop_right = cr; p.crop_top = ct; p.crop_bottom = cb;
     const bool is_dxgi_desktop = l->source && dynamic_cast<DxgiCaptureSource*>(l->source.get()) != nullptr;
@@ -90,7 +112,8 @@ static VisualParams make_visual_params(const std::shared_ptr<Layer>& l, bool y_f
                      is_dxgi_desktop || is_game_dxgi;
     // 源 Alpha 格式：image/text/solid/browser/media/comp 均已预乘；window/game/DXGI 桌面为直通。
     // DXGI Desktop Duplication 的 BGRA alpha 可能为 0/未定义，必须强制不透明，否则模糊/后处理会整层透明。
-    p.source_premultiplied = !(l->is_window || l->is_game || is_dxgi_desktop);
+    p.source_premultiplied = l->source ? l->source->source_premultiplied() : true;
+    if (l->is_window || l->is_game || is_dxgi_desktop) p.source_premultiplied = false;
     const bool chroma_bypass = g_chroma_bypass_active.load(std::memory_order_acquire) &&
                                GetTickCount64() <= g_chroma_bypass_until.load(std::memory_order_relaxed) &&
                                g_chroma_bypass_layer.load(std::memory_order_relaxed) == l->id;
@@ -160,6 +183,7 @@ cbuffer PostCB : register(b0) {
     float4 C1;   // shadow rgb, shadow_opacity
     float4 C2;   // shadow_offset_px.xy, step_px, 0
     float4 C3;   // uv_max.xy, 0, 0
+    float4 C4;   // 插件 PS：time_sec, tex_w, tex_h, 0
 }
 Texture2D    tex0 : register(t0);
 Texture2D    tex1 : register(t1);
@@ -262,6 +286,7 @@ struct alignas(16) PostCB {
     DirectX::XMFLOAT4 c1;
     DirectX::XMFLOAT4 c2;
     DirectX::XMFLOAT4 c3;
+    DirectX::XMFLOAT4 c4;
 };
 static_assert(sizeof(PostCB) % 16 == 0, "PostCB must be 16-byte aligned");
 
@@ -488,6 +513,10 @@ void Compositor::render(ID3D11DeviceContext* ctx, ID3D11RenderTargetView* rtv,
     Scene* scene = collection.active();
     if (!ctx || !rtv || !scene || !(width > 0.0f) || !(height > 0.0f) ||
         !std::isfinite(width) || !std::isfinite(height)) return;
+    // 5.0-B：先推进组件时钟、同步实例与项目内效果身份，再进入渲染（仅主线程）。
+    plugin_manager_instance().begin_component_frame();
+    plugin_manager_instance().sync_component_instances(collection);
+    plugin_manager_instance().sync_plugin_sources(collection);
     tick_animated_textures(ctx);
     rendered_.clear();
     render_scene(ctx, rtv, *scene, collection, width, height, 0);
@@ -636,11 +665,20 @@ void Compositor::render_scene(ID3D11DeviceContext* ctx, ID3D11RenderTargetView* 
             ID3D11ShaderResourceView* srv = l->is_comp ? comp_srv[l->id] : src_srv[l->source.get()];
             if (!l->visible || !srv) continue;
             ctx->IASetVertexBuffers(0, 1, &vb2d_, &stride, &offset);
-            VisualParams vp = make_visual_params(l, false);
-            if (vp.blur_enabled || vp.shadow_enabled)
-                draw_layer_posted(ctx, rtv, scene, l, srv, ortho, true, vp, width, height, z0);
+            Z2zLayerRuntimeTransform rt;
+            plugin_manager_instance().build_layer_runtime_transform(*l, rt);
+            plugin_manager_instance().apply_layer_ticks(*l, rt);
+            if (!rt.visible) continue;
+            Layer runtime_layer;
+            apply_runtime_transform(rt, *l, runtime_layer);
+            VisualParams vp = make_visual_params(l, false, rt.opacity);
+            std::vector<PluginShaderPass> passes;
+            plugin_manager_instance().prepare_layer_visual_passes(*l, rt, passes);
+            if (vp.blur_enabled || vp.shadow_enabled || !passes.empty())
+                draw_layer_posted(ctx, rtv, scene, runtime_layer, srv, ortho, true, vp,
+                                  width, height, z0, passes);
             else {
-                effect_.apply(ctx, ortho, l->screen_matrix_with_parent(&scene), srv, vp);
+                effect_.apply(ctx, ortho, runtime_layer.screen_matrix_with_parent(&scene), srv, vp);
                 ctx->DrawIndexed(6, 0, 0);
             }
 
@@ -657,12 +695,21 @@ void Compositor::render_scene(ID3D11DeviceContext* ctx, ID3D11RenderTargetView* 
             for (auto& l : group) {
                 ID3D11ShaderResourceView* srv = l->is_comp ? comp_srv[l->id] : src_srv[l->source.get()];
                 if (!l->visible || !srv) continue;
-                XMMATRIX world = l->world_matrix_with_parent(&scene, z0);
-                VisualParams vp = make_visual_params(l, true);
-                if (vp.blur_enabled || vp.shadow_enabled)
-                    draw_layer_posted(ctx, rtv, scene, l, srv, viewProj, false, vp, width, height, z0);
+                Z2zLayerRuntimeTransform rt;
+                plugin_manager_instance().build_layer_runtime_transform(*l, rt);
+                plugin_manager_instance().apply_layer_ticks(*l, rt);
+                if (!rt.visible) continue;
+                Layer runtime_layer;
+                apply_runtime_transform(rt, *l, runtime_layer);
+                VisualParams vp = make_visual_params(l, true, rt.opacity);
+                std::vector<PluginShaderPass> passes;
+                plugin_manager_instance().prepare_layer_visual_passes(*l, rt, passes);
+                if (vp.blur_enabled || vp.shadow_enabled || !passes.empty())
+                    draw_layer_posted(ctx, rtv, scene, runtime_layer, srv, viewProj, false, vp,
+                                      width, height, z0, passes);
                 else {
-                    effect_.apply(ctx, viewProj, world, srv, vp);
+                    effect_.apply(ctx, viewProj, runtime_layer.world_matrix_with_parent(&scene, z0),
+                                  srv, vp);
                     ctx->DrawIndexed(6, 0, 0);
                 }
             }
@@ -775,6 +822,10 @@ bool Compositor::init_post_fx(ID3D11Device* dev) {
 }
 
 void Compositor::shutdown_post_fx() {
+    for (auto& kv : plugin_shaders_) {
+        if (kv.second) kv.second->Release();
+    }
+    plugin_shaders_.clear();
     if (post_sampler_border_) post_sampler_border_->Release();
     if (post_sampler_) post_sampler_->Release();
     if (highlight_cb_) highlight_cb_->Release();
@@ -838,11 +889,12 @@ void Compositor::post_fullscreen_pass(ID3D11DeviceContext* ctx, ID3D11RenderTarg
                                       ID3D11PixelShader* ps,
                                       ID3D11ShaderResourceView* srv0, ID3D11ShaderResourceView* srv1,
                                       const XMFLOAT4& c0, const XMFLOAT4& c1, const XMFLOAT4& c2,
-                                      const XMFLOAT4& c3, ID3D11SamplerState* sampler) {
+                                      const XMFLOAT4& c3, ID3D11SamplerState* sampler,
+                                      const XMFLOAT4& c4) {
     PostCB cb;
     cb.ViewProj = XMMatrixIdentity();
     cb.World = XMMatrixIdentity();
-    cb.c0 = c0; cb.c1 = c1; cb.c2 = c2; cb.c3 = c3;
+    cb.c0 = c0; cb.c1 = c1; cb.c2 = c2; cb.c3 = c3; cb.c4 = c4;
     ctx->UpdateSubresource(post_cb_, 0, nullptr, &cb, 0, 0);
     // 先解除上一趟仍在槽位上的 SRV，再绑定新 RTV：避免 D3D11 因 RTV/SRV 冲突静默置空源纹理。
     ID3D11ShaderResourceView* null_srvs[2] = { nullptr, nullptr };
@@ -866,14 +918,31 @@ void Compositor::post_fullscreen_pass(ID3D11DeviceContext* ctx, ID3D11RenderTarg
     ctx->DrawIndexed(6, 0, 0);
 }
 
+ID3D11PixelShader* Compositor::ensure_plugin_shader(const PluginShaderPass& pass) {
+    auto it = plugin_shaders_.find(pass.key);
+    if (it != plugin_shaders_.end()) return it->second;
+    ID3D11PixelShader* ps = nullptr;
+    if (!pass.bytecode || pass.bytecode_size == 0) {
+        plugin_shaders_.emplace(pass.key, nullptr);
+        return nullptr;
+    }
+    if (FAILED(dev_->CreatePixelShader(pass.bytecode, pass.bytecode_size, nullptr, &ps)) || !ps) {
+        diag_log("compositor", "plugin pixel shader create failed: %s", pass.key.c_str());
+        ps = nullptr;
+    }
+    plugin_shaders_.emplace(pass.key, ps);
+    return ps;
+}
+
 bool Compositor::draw_layer_posted(ID3D11DeviceContext* ctx, ID3D11RenderTargetView* rtv,
-                                   Scene& scene, const std::shared_ptr<Layer>& l,
+                                   Scene& scene, const Layer& l,
                                    ID3D11ShaderResourceView* srv, const XMMATRIX& viewProj,
                                    bool is_2d, const VisualParams& p,
-                                   float width, float height, const ScreenToWorldZ0& z0) {
+                                   float width, float height, const ScreenToWorldZ0& z0,
+                                   const std::vector<PluginShaderPass>& plugin_passes) {
     (void)scene;
-    const XMMATRIX world = is_2d ? l->screen_matrix_with_parent(&scene)
-                                 : l->world_matrix_with_parent(&scene, z0);
+    const XMMATRIX world = is_2d ? l.screen_matrix_with_parent(&scene)
+                                 : l.world_matrix_with_parent(&scene, z0);
 
     float minx, miny, maxx, maxy;
     compute_quad_aabb(world, viewProj, width, height, minx, miny, maxx, maxy);
@@ -989,6 +1058,24 @@ bool Compositor::draw_layer_posted(ID3D11DeviceContext* ctx, ID3D11RenderTargetV
         }
     }
 
+    // 3.5) 托管 HLSL 视觉组件：按效果栈顺序在全屏 post-pass 链上执行。
+    if (!plugin_passes.empty()) {
+        ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+        const float time_sec = (float)plugin_manager_instance().component_time_sec();
+        const XMFLOAT4 c4(time_sec, (float)rw, (float)rh, 0.0f);
+        for (const PluginShaderPass& pass : plugin_passes) {
+            ID3D11PixelShader* ps = ensure_plugin_shader(pass);
+            if (!ps) continue;
+            const XMFLOAT4 p0(pass.params[0], pass.params[1], pass.params[2], pass.params[3]);
+            const XMFLOAT4 p1(pass.params[4], pass.params[5], pass.params[6], pass.params[7]);
+            const XMFLOAT4 p2(pass.params[8], pass.params[9], pass.params[10], pass.params[11]);
+            const XMFLOAT4 p3(pass.params[12], pass.params[13], pass.params[14], pass.params[15]);
+            post_fullscreen_pass(ctx, post_[other].rtv, ps, post_[content].srv, nullptr,
+                                 p0, p1, p2, p3, post_sampler_, c4);
+            std::swap(content, other);
+        }
+    }
+
     // 4) 合成回场景（定位四边形 + 预乘 SrcOver：out = src + shadow*(1-src.a)）
     ID3D11ShaderResourceView* null_final_srvs[2] = { nullptr, nullptr };
     ctx->PSSetShaderResources(0, 2, null_final_srvs);
@@ -1007,6 +1094,7 @@ bool Compositor::draw_layer_posted(ID3D11DeviceContext* ctx, ID3D11RenderTargetV
     cb.c1 = XMFLOAT4(p.shadow_color[0], p.shadow_color[1], p.shadow_color[2], p.shadow_opacity);
     cb.c2 = XMFLOAT4(0, 0, 0, 0);
     cb.c3 = XMFLOAT4(0, 0, 0, 0);
+    cb.c4 = XMFLOAT4(0, 0, 0, 0);
     ctx->UpdateSubresource(post_cb_, 0, nullptr, &cb, 0, 0);
     ctx->VSSetShader(post_vs_quad_, nullptr, 0);
     ctx->PSSetShader(p.shadow_enabled ? post_ps_shadow_comp_ : post_ps_blit_, nullptr, 0);

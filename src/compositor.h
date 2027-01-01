@@ -7,6 +7,7 @@
 #include <chrono>
 #include "scene.h"
 #include "effect.h"
+#include "plugin_manager.h"
 
 namespace z2z {
 
@@ -58,13 +59,16 @@ private:
                               ID3D11ShaderResourceView* srv0, ID3D11ShaderResourceView* srv1,
                               const DirectX::XMFLOAT4& c0, const DirectX::XMFLOAT4& c1,
                               const DirectX::XMFLOAT4& c2, const DirectX::XMFLOAT4& c3,
-                              ID3D11SamplerState* sampler);
-    // 处理带模糊/投影的图层（含投影对称留白防截断），返回 true 表示已绘制
+                              ID3D11SamplerState* sampler,
+                              const DirectX::XMFLOAT4& c4 = DirectX::XMFLOAT4(0, 0, 0, 0));
+    // 处理带模糊/投影/插件托管 HLSL 的图层（含投影对称留白防截断），返回 true 表示已绘制
     bool draw_layer_posted(ID3D11DeviceContext* ctx, ID3D11RenderTargetView* rtv,
-                           Scene& scene, const std::shared_ptr<Layer>& l,
+                           Scene& scene, const Layer& l,
                            ID3D11ShaderResourceView* srv, const DirectX::XMMATRIX& viewProj,
                            bool is_2d, const VisualParams& p,
-                           float width, float height, const ScreenToWorldZ0& z0);
+                           float width, float height, const ScreenToWorldZ0& z0,
+                           const std::vector<PluginShaderPass>& plugin_passes);
+    ID3D11PixelShader* ensure_plugin_shader(const PluginShaderPass& pass);
 
     Effect effect_;
     ID3D11Device* dev_ = nullptr;
@@ -97,6 +101,7 @@ private:
     ID3D11Buffer*       post_cb_ = nullptr;
     ID3D11SamplerState* post_sampler_ = nullptr;          // 严格 clamp，preserve_edges=true
     ID3D11SamplerState* post_sampler_border_ = nullptr;   // 透明 border，preserve_edges=false
+    std::unordered_map<std::string, ID3D11PixelShader*> plugin_shaders_;   // 按 plugin/component 缓存
 
     // 场景过渡快照（切场景前上一帧）
     ID3D11Texture2D* prev_scene_tex_ = nullptr;

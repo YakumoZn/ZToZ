@@ -1,0 +1,10 @@
+{
+  "id": "com.z2z.orbit_motion",
+  "name": "Orbit Motion",
+  "version": "1.0.0",
+  "author": "ZToZ",
+  "description": "ZToZ v0.5.0 5.0-B pure C component sample: runtime 3D motion and managed HLSL scanline filter.",
+  "entry": "orbit_motion.dll",
+  "api_version": 1,
+  "top_menu": false
+}

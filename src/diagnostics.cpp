@@ -16,8 +16,14 @@
 #include <io.h>
 #include <fcntl.h>
 
-static_assert(sizeof(Z2zHostApi) > 0 && Z2Z_PLUGIN_API_VERSION == 1,
-              "Z2zHostApi ABI invalid or API version changed without updating the freeze");
+static_assert(sizeof(Z2zHostApi) > 0 && sizeof(Z2zPluginInfo) > 0 &&
+                  sizeof(Z2zRuntimeState) > 0 && sizeof(Z2zUiApi) > 0 &&
+                  sizeof(Z2zMenuItemDesc) > 0 && sizeof(Z2zPanelDesc) > 0 &&
+                  sizeof(Z2zPropDesc) > 0 && sizeof(Z2zPropReader) > 0 &&
+                  sizeof(Z2zLayerRuntimeTransform) > 0 && sizeof(Z2zComponentDesc) > 0 &&
+                  sizeof(Z2zSourceDesc) > 0 &&
+                  Z2Z_PLUGIN_API_VERSION == 1,
+              "Z2z plugin ABI invalid or API version changed without updating the freeze");
 
 namespace z2z {
 
