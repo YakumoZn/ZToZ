@@ -183,6 +183,9 @@ static void build_create_layer_modal(UIState& st, Scene& scene, CompositionComma
                 st.region_pending = true;   // 主循环框选后自动重开本弹窗（保留草稿）
                 ImGui::CloseCurrentPopup();
                 st.create_layer_type = -1;
+                // 必须先结束当前 BeginPopupModal 的 ID 栈；提前 return 会残留 popup 栈，
+                // 框选返回重开弹窗时触发 ImGui 栈错位并崩溃。
+                ImGui::EndPopup();
                 return;
             }
             ImGui::SameLine();
@@ -263,7 +266,7 @@ static void build_create_layer_modal(UIState& st, Scene& scene, CompositionComma
             }
             case 15: {   // 框选区域：主循环 region_confirm 创建（始终新建图层，不覆盖已有桌面层）
                 if (st.region_draft_valid) st.region_confirm = true;
-                else deferred = true;
+                deferred = true;   // 不向队列推默认 Set2D 空命令
                 break;
             }
             default: deferred = true; break;
