@@ -12,6 +12,10 @@ namespace z2z {
 // 效果实例 id 单调计数器（AddLayerEffect 分配）
 static uint64_t s_effect_instance = 0;
 
+void note_effect_instance_id(uint64_t id) {
+    if (id > s_effect_instance) s_effect_instance = id;
+}
+
 // 图层复制后重新分配效果实例 id（避免与原图层冲突）
 static void reinstance_effects(Layer& l) {
     for (auto& fx : l.effects) fx.instance_id = ++s_effect_instance;

@@ -658,7 +658,9 @@ static bool draw_prop_controls(const std::vector<ComponentProp>& props,
         switch (p.type) {
         case Z2Z_PROP_FLOAT: {
             float v = plugin_param_float(params, p);
-            if (ImGui::SliderFloat(label, &v, p.min_value, p.max_value,
+            prop_cell(label);
+            ImGui::SetNextItemWidth(-1.0f);
+            if (ImGui::SliderFloat("##pfloat", &v, p.min_value, p.max_value,
                                    p.fmt.empty() ? "%.3f" : p.fmt.c_str())) {
                 updated[p.id] = v;
                 changed = true;
@@ -667,7 +669,9 @@ static bool draw_prop_controls(const std::vector<ComponentProp>& props,
         }
         case Z2Z_PROP_INT: {
             int v = plugin_param_int(params, p);
-            if (ImGui::SliderInt(label, &v, p.min_int, p.max_int)) {
+            prop_cell(label);
+            ImGui::SetNextItemWidth(-1.0f);
+            if (ImGui::SliderInt("##pint", &v, p.min_int, p.max_int)) {
                 updated[p.id] = v;
                 changed = true;
             }
@@ -1047,6 +1051,8 @@ void build_properties_panel(UIState& st, Scene& scene, SceneCollection& collecti
                             const std::vector<std::shared_ptr<Z2ZSource>>& sources,
                             AudioMixer& mixer, int canvas_w, int canvas_h) {
     ImGui::Begin(win_title("panel.properties", "PanelProperties").c_str(), &st.show_properties);
+    // 插件属性控件都在两列表格里；横向滚动会把左列（标签/滑条）和效果标题首字母裁掉。
+    ImGui::SetScrollX(0.0f);
     // 预览可见时由预览面板先处理；这里仅在预览隐藏时接管，且只允许在非 UI 区域确认取色。
     ui_process_chroma_eyedropper(st, scene, queue, ImGui::GetCurrentContext()->HoveredWindow == nullptr);
 

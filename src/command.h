@@ -93,6 +93,9 @@ struct CompositionCommand {
     LayerEffect effect_data;        // UpdateLayerEffect 完整快照（含未来所有效果参数，彻底告别漏接）
 };
 
+// 工程载入后同步效果实例 id 计数器，避免新增效果与已载入效果撞 id。
+void note_effect_instance_id(uint64_t id);
+
 class CompositionCommandQueue {
 public:
     void push(const CompositionCommand& c) { pending_.push_back(c); }

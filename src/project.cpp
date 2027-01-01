@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "project.h"
+#include "command.h"
 #include "plugin_manager.h"
 #include "diagnostics.h"
 #include "image.h"
@@ -208,6 +209,7 @@ static bool effect_from_json(const json& j, LayerEffect& out) {
     try {
         LayerEffect e;
         e.instance_id = json_uint(j, "id", 0);
+        note_effect_instance_id(e.instance_id);
         const std::string t = json_string(j, "type", "crop");
         const IEffectHandler* h = find_effect_handler_by_id(t);
         if (!h) return false;   // 未知效果器 ID：不再伪装成 Crop
